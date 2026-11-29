@@ -1,6 +1,8 @@
 package de.breast.telemetry
 
 import de.breast.api.PointTApiClient
+import de.breast.spot.SpotPriceClient
+import java.time.Instant
 import java.time.LocalDate
 import kotlin.math.max
 import kotlin.math.min
@@ -42,9 +44,9 @@ data class PowerObservationResult(
  * Physics principle:
  *   Average Electrical Power: P_meas = E_rec / Δt_active
  *
- * Inverter power relationship:
- *   P_elec(M) = P_parasitic + P_compRef * (0.35 + 0.65 * (M / 50.0))
- *   P_compRef_obs = (P_meas - P_parasitic) / (0.35 + 0.65 * (M / 50.0))
+ * Single-phase linear inverter power relationship (230V × 8A = 1.84 kW @ 100% mod):
+ *   P_elec(M) = P_parasitic + P_rated * (M / 100.0) = P_parasitic + P_compRef50 * (M / 50.0)
+ *   P_compRef_obs = (P_meas - P_parasitic) / (M / 50.0)
  *
  * Parameter refinement via recursive Exponential Moving Average (EMA):
  *   P_compRef_(k+1) = (1 - α) * P_compRef_(k) + α * P_compRef_obs
@@ -77,9 +79,9 @@ class AdaptivePowerObserver(
         val measuredAvgPowerKw = recordedEnergyKwh / activeHeatingHours
         val parasitic = store.parasiticBaselinePowerKw.coerceIn(0.010, 0.150)
 
-        // Invert our physical inverter power model:
-        // P_elec(M) = P_parasitic + P_compRef * (0.35 + 0.65 * (M / 50.0))
-        val modFactor = max(0.35, 0.35 + 0.65 * (averageModulationPct / 50.0))
+        // Single-phase linear inverter power model:
+        // P_elec(M) = P_parasitic + P_rated * (M / 100.0) = P_parasitic + P_compRef50 * (M / 50.0)
+        val modFactor = max(0.15, averageModulationPct / 50.0)
         val measuredCompPowerKw = max(0.10, measuredAvgPowerKw - parasitic)
         val inferredCompRefKw = (measuredCompPowerKw / modFactor).coerceIn(0.20, 2.00)
         val inferredTotalRefKw = inferredCompRefKw + parasitic
@@ -90,13 +92,17 @@ class AdaptivePowerObserver(
         // Recursive Exponential Moving Average (EMA) update
         val newCompRef = (1.0 - learningRateEma) * prevCompRef + learningRateEma * inferredCompRefKw
         val newTotalPower = (newCompRef + parasitic).coerceIn(minAllowedPowerKw, maxAllowedPowerKw)
-        val isAlreadyIncorporated = (store.lastLearnedPowerDate == date)
+        // Monotonic date guard: never re-apply an already-incorporated or older date unless forceUpdate is true
+        val lastLearned = store.lastLearnedPowerDate
+        val isAlreadyIncorporated = lastLearned != null && date <= lastLearned
         val targetCycleCount = if (isAlreadyIncorporated) store.learnedPowerCycleCount else store.learnedPowerCycleCount + 1
 
         if (applyToStore && (!isAlreadyIncorporated || forceUpdate)) {
             store.estimatedPowerKw = newTotalPower
             store.learnedPowerCycleCount = targetCycleCount
-            store.lastLearnedPowerDate = date
+            if (lastLearned == null || date > lastLearned) {
+                store.lastLearnedPowerDate = date
+            }
         }
 
         val logMsg = String.format(
@@ -143,7 +149,8 @@ class AdaptivePowerObserver(
         forceRecalibrate: Boolean = false
     ): PowerObservationResult? {
         val dateStr = targetDate.toString()
-        if (store.lastLearnedPowerDate == dateStr && applyToStore && !forceRecalibrate) {
+        val lastLearned = store.lastLearnedPowerDate
+        if (lastLearned != null && dateStr <= lastLearned && applyToStore && !forceRecalibrate) {
             return null
         }
 
@@ -164,9 +171,13 @@ class AdaptivePowerObserver(
             0.0
         }
 
-        // 2. Filter telemetry snapshots for space heating during target date
+        // 2. Filter telemetry snapshots for space heating during target local Europe/Berlin date
+        // (Bosch eMon daily buckets align to local calendar day, not UTC ISO string prefix)
         val dateSnaps = snapshots.filter { s ->
-            s.timestampIso.startsWith(dateStr) &&
+            val snapLocalDate = Instant.ofEpochSecond(s.epochSeconds)
+                .atZone(SpotPriceClient.BERLIN_ZONE)
+                .toLocalDate()
+            snapLocalDate == targetDate &&
                 s.modulationPct != null &&
                 s.modulationPct > 5.0 &&
                 s.isHeatingActive &&
@@ -196,7 +207,7 @@ class AdaptivePowerObserver(
         } else {
             // If eMon is not available (e.g. gateway offline / mock), derive an initial
             // observation from active runtime using current estimated power scaled to modulation
-            val modFactor = max(0.35, 0.35 + 0.65 * (avgMod / 50.0))
+            val modFactor = max(0.15, avgMod / 50.0)
             (store.estimatedPowerKw * modFactor * activeHours).coerceAtLeast(minRecordedEnergyKwh)
         }
 

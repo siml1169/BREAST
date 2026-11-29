@@ -45,15 +45,16 @@ data class HeatPumpTelemetrySnapshot(
         }
 
     val isDefrostActive: Boolean
-        get() = ((modulationPct ?: 0.0) > 5.0) && (
-            demand?.contains("frost", ignoreCase = true) == true ||
-                demand?.contains("defrost", ignoreCase = true) == true
+        get() = ((modulationPct ?: 0.0) > 5.0) && !isDhwActive && !isThermalDisinfectionActive && (
+            demand?.contains("defrost", ignoreCase = true) == true ||
+                (supplyTempC != null && returnTempC != null && (supplyTempC - returnTempC) < -0.2)
         )
 
     val isHeatingActive: Boolean
-        get() = !isDhwActive && !isDefrostActive && !isThermalDisinfectionActive && (
+        get() = !isDhwActive && !isDefrostActive && !isThermalDisinfectionActive && ((modulationPct ?: 0.0) > 5.0) && (
             demand?.contains("ch", ignoreCase = true) == true ||
                 demand?.contains("hc", ignoreCase = true) == true ||
+                demand?.contains("frost", ignoreCase = true) == true ||
                 (demand == null && chStatus?.equals("on", ignoreCase = true) == true && (modulationPct ?: 0.0) > 10.0 && (deltaTempC ?: 0.0) > 0.5)
         )
 
@@ -79,5 +80,27 @@ data class HeatPumpTelemetrySnapshot(
 
     companion object {
         const val CSV_HEADER = "timestamp_iso,epoch_seconds,outdoor_temp_c,supply_temp_c,return_temp_c,condenser_temp_c,setpoint_temp_c,modulation_pct,demand,ch_status,spot_price_gross_ct,spot_price_net_ct"
+
+        const val MIN_VALID_SCREED_RETURN_C = 14.0
+        const val MAX_VALID_SCREED_RETURN_C = 33.5
+
+        /**
+         * Returns the most recent floor-screed return temperature from [snapshots], excluding
+         * DHW charging cycles, thermal disinfection, defrost, and post-DHW residual hot-coil readings
+         * where returnTempC reflects the 36-66°C DHW heat-exchanger loop instead of the floor slab.
+         */
+        fun extractCleanScreedReturnTempC(
+            snapshots: List<HeatPumpTelemetrySnapshot>,
+            lookbackCount: Int = 24
+        ): Double? {
+            return snapshots.asReversed().take(lookbackCount).firstNotNullOfOrNull { s ->
+                val ret = s.returnTempC ?: return@firstNotNullOfOrNull null
+                if (s.isDhwActive || s.isThermalDisinfectionActive || s.isDefrostActive) return@firstNotNullOfOrNull null
+                if (ret !in MIN_VALID_SCREED_RETURN_C..MAX_VALID_SCREED_RETURN_C) return@firstNotNullOfOrNull null
+                val sup = s.supplyTempC
+                if (sup != null && ret > sup + 1.5) return@firstNotNullOfOrNull null
+                ret
+            }
+        }
     }
 }

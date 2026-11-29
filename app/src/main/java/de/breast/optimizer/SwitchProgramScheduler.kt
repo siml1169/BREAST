@@ -154,7 +154,9 @@ data class DailySwitchSchedulePlan(
     val estimatedModulationPct: Double = 0.0,
     val estimatedDhwElectricityKwh: Double = 0.0,
     val estimatedDhwCostEuro: Double = 0.0,
-    val physicsBreakdown: String? = null
+    val physicsBreakdown: String? = null,
+    val estimatedAvgOutdoorTempC: Double? = null,
+    val estimatedCop: Double? = null
 )
 
 @Serializable
@@ -167,7 +169,7 @@ data class SwitchScheduleConfig(
     val temperatureSlider: HeatingTemperatureSlider = HeatingTemperatureSlider(currentValueC = 21.5),
     val inactiveOffTempC: Double = 15.0,
     val dailyBudgetEuro: Double? = null,
-    val estimatedPowerKw: Double = 0.7,
+    val estimatedPowerKw: Double = 0.92,
     val autoPowerModulationEnabled: Boolean = false,
     val maxSwitchPointsPerDay: Int = 2,
     val timeRasterMinutes: Int = 15,
@@ -831,7 +833,10 @@ class SwitchProgramScheduler(
     data class SyncDetailedResult(
         val logs: List<String>,
         val appliedHcSignatures: Map<String, String>,
-        val isSuccess: Boolean
+        val isSuccess: Boolean,
+        val protectedDays: Set<String> = emptySet(),
+        val liveHcSignatureByDay: Map<String, String> = emptyMap(),
+        val liveTodayWindows: List<TimeWindow> = emptyList()
     )
 
     suspend fun syncSchedulesToHeatPumpDetailed(
@@ -843,21 +848,23 @@ class SwitchProgramScheduler(
         dryRun: Boolean = true,
         currentMinuteOfDay: Int? = null,
         todayDayCode: String? = null,
-        forcePush: Boolean = false
+        forcePush: Boolean = false,
+        allowOverrideProtectedToday: Boolean = false
     ): SyncDetailedResult {
         val logs = mutableListOf<String>()
         val prefix = if (dryRun) "[DRY-RUN]" else "[LIVE-SYNC]"
         val sliderTemp = config.targetHeatingTempC
+        val protectedDays = mutableSetOf<String>()
+        var liveTodayWindows = emptyList<TimeWindow>()
 
         if (dryRun) {
             var hcUpdatesByDay = plans.associate { it.dayOfWeekCode to it.heatingSwitchPoints }
-            if (todayDayCode != null && currentMinuteOfDay != null) {
+            if (!allowOverrideProtectedToday && todayDayCode != null && currentMinuteOfDay != null) {
                 val isMidday = currentMinuteOfDay >= MIDDAY_LOCK_HOUR * 60
-                val todayPlan = plans.firstOrNull { it.dayOfWeekCode.equals(todayDayCode, ignoreCase = true) }
-                val halfReached = todayPlan != null && isHalfRunTimeReached(todayPlan.sharedWindows, currentMinuteOfDay)
-                if (isMidday || halfReached) {
+                if (isMidday) {
                     hcUpdatesByDay = hcUpdatesByDay.filterKeys { it != todayDayCode }
-                    val reason = if (isMidday) "midday lock active (${currentMinuteOfDay / 60}:${String.format("%02d", currentMinuteOfDay % 60)} >= 12:00)" else "half of run time reached ($currentMinuteOfDay min)"
+                    protectedDays.add(todayDayCode)
+                    val reason = "midday lock active (${currentMinuteOfDay / 60}:${String.format("%02d", currentMinuteOfDay % 60)} >= 12:00)"
                     logs.add("$prefix Protected today's ($todayDayCode) running schedule: $reason. Preserving today.")
                 }
             }
@@ -876,7 +883,7 @@ class SwitchProgramScheduler(
                 }
             }
             val drySignatures = hcUpdatesByDay.mapValues { (day, pts) -> computeDaySignature(pts, day) }
-            return SyncDetailedResult(logs, drySignatures, isSuccess = true)
+            return SyncDetailedResult(logs, drySignatures, isSuccess = true, protectedDays = protectedDays)
         }
 
         // 1. Read existing HC1 and DHW1 switchPrograms first so we match the hardware's exact setpoint names & raster
@@ -903,12 +910,85 @@ class SwitchProgramScheduler(
             defaultOff = config.dhwOffSetpoint
         )
         val dhwRaster = existingDhwProg?.switchPointTimeRaster ?: config.timeRasterMinutes
-        val dhwMaxPerDay = minOf(
-            existingDhwProg?.maxNbOfSwitchPointsPerDay ?: config.maxSwitchPointsPerDay,
-            config.maxSwitchPointsPerDay
-        )
+        val dhwMaxPerDay = existingDhwProg?.maxNbOfSwitchPointsPerDay ?: 4
 
-        // 2. Update ONLY the Heating ON target temperature level (never overwrite setback/eco to 15°C!)
+        val liveHcSignatureByDay = DAY_ORDER
+            .map { day -> day to computeDaySignature(existingHcProg?.switchPoints.orEmpty(), day) }
+            .filter { it.second.isNotBlank() }
+            .toMap()
+
+        // 2. Build switchPoints using hardware-detected setpoint names, time raster, and per-day switch point cap
+        var hcUpdatesByDay = plans.mapIndexed { idx, plan ->
+            plan.dayOfWeekCode to windowsToSwitchPoints(
+                dayOfWeekCode = plan.dayOfWeekCode,
+                windows = plan.heatingWindows.ifEmpty { plan.sharedWindows },
+                onSetpoint = hcOnSetpoint,
+                offSetpoint = hcOffSetpoint,
+                maxSwitchPoints = hcMaxPerDay,
+                rasterOverrideMinutes = hcRaster,
+                currentMinuteOfDay = if (idx == 0) currentMinuteOfDay else null
+            )
+        }.toMap()
+        var dhwUpdatesByDay = plans.mapIndexed { idx, plan ->
+            plan.dayOfWeekCode to windowsToSwitchPoints(
+                dayOfWeekCode = plan.dayOfWeekCode,
+                windows = plan.dhwWindows.ifEmpty { plan.sharedWindows },
+                onSetpoint = dhwOnSetpoint,
+                offSetpoint = dhwOffSetpoint,
+                maxSwitchPoints = dhwMaxPerDay,
+                rasterOverrideMinutes = dhwRaster,
+                currentMinuteOfDay = if (idx == 0) currentMinuteOfDay else null
+            )
+        }.toMap()
+
+        // HARDWARE RUNTIME & MIDDAY LOCK PROTECTION:
+        // Once midday arrives (12:00 CET or currentMinuteOfDay >= 720), or if today's running schedule has reached half its runtime,
+        // DO NOT overwrite today's switch points on the heat pump (unless user explicitly confirmed override via modal).
+        if (todayDayCode != null && currentMinuteOfDay != null) {
+            val existingTodayWindows = parseWindowsFromSwitchPoints(
+                points = existingHcProg?.switchPoints.orEmpty(),
+                dayOfWeekCode = todayDayCode,
+                onSetpoint = hcOnSetpoint
+            )
+            liveTodayWindows = existingTodayWindows
+            if (!allowOverrideProtectedToday) {
+                val isMidday = currentMinuteOfDay >= MIDDAY_LOCK_HOUR * 60
+                val halfReached = isHalfRunTimeReached(existingTodayWindows, currentMinuteOfDay)
+                if (isMidday || halfReached) {
+                    if (hcUpdatesByDay.containsKey(todayDayCode)) {
+                        hcUpdatesByDay = hcUpdatesByDay.filterKeys { it != todayDayCode }
+                        dhwUpdatesByDay = dhwUpdatesByDay.filterKeys { it != todayDayCode }
+                        protectedDays.add(todayDayCode)
+                        val runningWinStr = existingTodayWindows.firstOrNull()?.let { w ->
+                            String.format("%02d:%02d - %02d:%02d (%d min)", w.startMinutes / 60, w.startMinutes % 60, w.endMinutes / 60, w.endMinutes % 60, w.durationMinutes)
+                        } ?: "active window"
+                        val reason = if (isMidday) {
+                            "midday lock active (${currentMinuteOfDay / 60}:${String.format("%02d", currentMinuteOfDay % 60)} >= 12:00)"
+                        } else {
+                            "half of run time reached (${currentMinuteOfDay / 60}:${String.format("%02d", currentMinuteOfDay % 60)})"
+                        }
+                        logs.add(
+                            "$prefix Protected today's ($todayDayCode) running schedule ($runningWinStr): " +
+                                "$reason. Preserving existing switch points on heat pump."
+                        )
+                    }
+                }
+            }
+        }
+
+        if (hcUpdatesByDay.isEmpty() && dhwUpdatesByDay.isEmpty()) {
+            logs.add("$prefix All candidate days protected; skipped heat pump write.")
+            return SyncDetailedResult(
+                logs = logs,
+                appliedHcSignatures = emptyMap(),
+                isSuccess = true,
+                protectedDays = protectedDays,
+                liveHcSignatureByDay = liveHcSignatureByDay,
+                liveTodayWindows = liveTodayWindows
+            )
+        }
+
+        // 3. Update ONLY the Heating ON target temperature level when switch points are actually pushed
         val prevComfortNode = apiClient.getResource(gatewayId, "/heatingCircuits/$hcId/temperatureLevels/$hcOnSetpoint")
         val prevComfortVal = prevComfortNode?.value?.toString() ?: "?"
         val comfortTempOk = apiClient.setHeatingTemperatureLevel(
@@ -936,55 +1016,6 @@ class SwitchProgramScheduler(
         logs.add(
             "$prefix PUT /heatingCircuits/$hcId/temperatureLevels/$hcOnSetpoint: $prevComfortVal°C -> ${sliderTemp}°C (ok=$comfortTempOk) | $setbackStatus"
         )
-
-        // 3. Build switchPoints using hardware-detected setpoint names, time raster, and per-day switch point cap
-        var hcUpdatesByDay = plans.mapIndexed { idx, plan ->
-            plan.dayOfWeekCode to windowsToSwitchPoints(
-                dayOfWeekCode = plan.dayOfWeekCode,
-                windows = plan.heatingWindows.ifEmpty { plan.sharedWindows },
-                onSetpoint = hcOnSetpoint,
-                offSetpoint = hcOffSetpoint,
-                maxSwitchPoints = hcMaxPerDay,
-                rasterOverrideMinutes = hcRaster,
-                currentMinuteOfDay = if (idx == 0) currentMinuteOfDay else null
-            )
-        }.toMap()
-        var dhwUpdatesByDay = plans.mapIndexed { idx, plan ->
-            plan.dayOfWeekCode to windowsToSwitchPoints(
-                dayOfWeekCode = plan.dayOfWeekCode,
-                windows = plan.dhwWindows.ifEmpty { plan.sharedWindows },
-                onSetpoint = dhwOnSetpoint,
-                offSetpoint = dhwOffSetpoint,
-                maxSwitchPoints = dhwMaxPerDay,
-                rasterOverrideMinutes = dhwRaster,
-                currentMinuteOfDay = if (idx == 0) currentMinuteOfDay else null
-            )
-        }.toMap()
-
-        // HARDWARE RUNTIME & MIDDAY LOCK PROTECTION:
-        // Once midday arrives (12:00 CET or currentMinuteOfDay >= 720), or if today's running schedule has reached half its runtime,
-        // DO NOT overwrite today's switch points on the heat pump!
-        if (todayDayCode != null && currentMinuteOfDay != null) {
-            val isMidday = currentMinuteOfDay >= MIDDAY_LOCK_HOUR * 60
-            val existingTodayWindows = parseWindowsFromSwitchPoints(
-                points = existingHcProg?.switchPoints.orEmpty(),
-                dayOfWeekCode = todayDayCode,
-                onSetpoint = hcOnSetpoint
-            )
-            val halfReached = isHalfRunTimeReached(existingTodayWindows, currentMinuteOfDay)
-            if (isMidday || halfReached) {
-                if (hcUpdatesByDay.containsKey(todayDayCode)) {
-                    hcUpdatesByDay = hcUpdatesByDay.filterKeys { it != todayDayCode }
-                    dhwUpdatesByDay = dhwUpdatesByDay.filterKeys { it != todayDayCode }
-                    val runningWinStr = existingTodayWindows.firstOrNull()?.formatWindow() ?: "active window"
-                    val reason = if (isMidday) "midday lock active (${currentMinuteOfDay / 60}:${String.format("%02d", currentMinuteOfDay % 60)} >= 12:00)" else "half of run time reached (${currentMinuteOfDay / 60}:${String.format("%02d", currentMinuteOfDay % 60)})"
-                    logs.add(
-                        "$prefix Protected today's ($todayDayCode) running schedule ($runningWinStr): " +
-                            "$reason. Preserving existing switch points on heat pump."
-                    )
-                }
-            }
-        }
 
         val mergedHcPoints = mergeWithExistingWeekSchedule(
             existingSwitchPoints = existingHcProg?.switchPoints.orEmpty(),
@@ -1028,7 +1059,10 @@ class SwitchProgramScheduler(
         return SyncDetailedResult(
             logs = logs,
             appliedHcSignatures = appliedSignatures,
-            isSuccess = isSuccess
+            isSuccess = isSuccess,
+            protectedDays = protectedDays,
+            liveHcSignatureByDay = liveHcSignatureByDay,
+            liveTodayWindows = liveTodayWindows
         )
     }
 

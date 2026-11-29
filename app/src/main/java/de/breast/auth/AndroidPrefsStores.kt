@@ -8,6 +8,7 @@ import de.breast.optimizer.HolisticOptimizationConfig
 import de.breast.optimizer.OptimizationPreference
 import de.breast.optimizer.SwitchScheduleConfig
 import de.breast.spot.ElectricityTariffConfig
+import de.breast.spot.SpotPriceSlot
 import de.breast.spot.SpotPriceSource
 import de.breast.spot.TariffPricingModel
 import de.breast.spot.TimeOfUseTimetable
@@ -74,6 +75,40 @@ class AndroidPrefsScheduleStateStore(context: Context) : ScheduleStateStore {
 
     override suspend fun saveState(state: ScheduleSyncState) {
         prefs.edit().putString("sync_state_json", json.encodeToString(state)).apply()
+    }
+}
+
+/**
+ * Lightweight local cache of Day-Ahead [SpotPriceSlot] entries so 15-minute background
+ * telemetry ticks and pull-to-refresh snapshots attach exact spot_gross_ct / spot_net_ct
+ * without making redundant EPEX spot API calls.
+ */
+class AndroidPrefsSpotCache(context: Context) {
+    private val prefs = context.applicationContext.getSharedPreferences("breast_spot_cache", Context.MODE_PRIVATE)
+    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+
+    fun saveSlots(slots: List<SpotPriceSlot>, nowEpochSeconds: Long = System.currentTimeMillis() / 1000L) {
+        if (slots.isEmpty()) return
+        val cutoffPast = nowEpochSeconds - 48L * 3600L
+        val merged = (loadSlots() + slots)
+            .filter { it.endEpochSeconds >= cutoffPast }
+            .associateBy { it.startEpochSeconds }
+            .values
+            .sortedBy { it.startEpochSeconds }
+        runCatching {
+            prefs.edit().putString("spot_slots_json", json.encodeToString(merged)).apply()
+        }
+    }
+
+    fun loadSlots(): List<SpotPriceSlot> {
+        val raw = prefs.getString("spot_slots_json", null) ?: return emptyList()
+        return runCatching { json.decodeFromString<List<SpotPriceSlot>>(raw) }.getOrDefault(emptyList())
+    }
+
+    fun findSlotForEpoch(epochSeconds: Long): SpotPriceSlot? {
+        return loadSlots().firstOrNull { slot ->
+            epochSeconds in slot.startEpochSeconds until slot.endEpochSeconds
+        }
     }
 }
 
@@ -193,7 +228,11 @@ class UserSettingsStore(context: Context) : de.breast.telemetry.ThermalParameter
     }
 
     override var estimatedPowerKw: Double
-        get() = prefs.getFloat("estimated_power_kw", 0.7f).toDouble()
+        get() {
+            val raw = prefs.getFloat("estimated_power_kw", 0.92f).toDouble()
+            // Sanitize legacy distorted calibration (> 1.15 kW caused by pre-fix "frost" classification)
+            return if (raw > 1.15 && learnedPowerCycleCount <= 2) 0.92 else raw
+        }
         set(value) = prefs.edit().putFloat("estimated_power_kw", value.toFloat()).apply()
 
     override var learnedPowerCycleCount: Int

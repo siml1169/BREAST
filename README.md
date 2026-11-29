@@ -6,7 +6,7 @@
 
 *Languages / Sprachen / 语言: **English** | [Deutsch](README_DE.md) | [中文](README_ZH.md)*
 
-[![Build Status](https://img.shields.io/badge/Build-Passing%20(76%2F76%20tests)-brightgreen.svg)]()
+[![Build Status](https://img.shields.io/badge/Build-Passing%20(110%2F110%20tests)-brightgreen.svg)]()
 [![Platform](https://img.shields.io/badge/Platform-Android%2014%2B%20%28API%2026%E2%80%9335%29-blue.svg)]()
 [![Dev Environment](https://img.shields.io/badge/Dev%20Environment-Bosch%20Compress%207400i%20AW-orange.svg)]()
 [![Dev Gateway](https://img.shields.io/badge/Dev%20Gateway-Bosch%20Connect--Key%20K30%20RF-purple.svg)]()
@@ -56,10 +56,11 @@ The app interfaces directly with Bosch's **PointT Cloud API** (`pointt-api.bosch
 
 ---
 
-### 3. Controller Manual Adjustment Protection (3-Tap Shield)
-* **Hardware Override Shield:** If anyone adjusts the room thermostat on the wall or alters switch points in the official Bosch HomeCom app, BREAST detects the schedule signature divergence.
-* **Auto-Sync Protection:** The background daemon halts automatic overwrites to respect manual user intervention.
-* **3-Tap Confirmation Barrier:** Overwriting manual heat pump modifications from the app requires tapping "Sync" three times with an explicit warning banner, preventing accidental schedule resets.
+### 3. Enforced Schedule Ledger & Interactive Comparison Modal
+* **SQLite Schedule Ledger (`enforced_schedules`, DB v3):** Persists every realized BREAST schedule (`STATUS_ENFORCED` / `STATUS_SUPERSEDED`) so background and foreground checks always compare against an authoritative history.
+* **Strict Background Safety:** Background sync runs strictly once per day on Day-Ahead publish (`>= 12:00 CET`) plus missed-day catch-up, pausing automatically if live Bosch controller switch points or `operationMode` were manually modified.
+* **Interactive Schedule Comparison Modal:** When foreground Sync detects a recalculated challenger or manual controller edit, BREAST leaves the heat pump untouched and presents a side-by-side comparison modal (**Current Schedule** vs **New BREAST Challenger**) with **Keep Current Schedule** / **Switch to New Schedule** controls.
+* **Read-Only Pull-to-Refresh:** Dragging down and releasing actively refreshes live Bosch telemetry, reconciles Today/Tomorrow cards from DB, and redraws the dashboard without pushing schedules to the heat pump.
 
 ---
 

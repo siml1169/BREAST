@@ -252,6 +252,20 @@ data class AppStrings(
     val weatherOfflineMsg: String
 )
 
+data class ScheduleChallengeStrings(
+    val modalTitleFormat: String,
+    val currentHeader: String,
+    val newHeader: String,
+    val originBreastDb: String,
+    val originManualHp: String,
+    val originLegacyHp: String,
+    val halfRunWarningFormat: String,
+    val middayWarning: String,
+    val keepCurrentBtn: String,
+    val switchNewBtn: String,
+    val keptToast: String
+)
+
 data class NotificationStrings(
     val channelAuthName: String,
     val channelAuthDesc: String,
@@ -1431,6 +1445,56 @@ object BreastI18n {
             AppLanguage.DE -> NOTIF_DE
             AppLanguage.ZH -> NOTIF_ZH
             AppLanguage.EN -> NOTIF_EN
+        }
+    }
+
+    private val CHALLENGE_EN = ScheduleChallengeStrings(
+        modalTitleFormat = "Schedule Difference — %s (%s)",
+        currentHeader = "CURRENT SCHEDULE ON HEAT PUMP",
+        newHeader = "NEW BREAST CHALLENGER",
+        originBreastDb = "BREAST Enforced (DB)",
+        originManualHp = "Manual Adjustment on Bosch HP",
+        originLegacyHp = "Active on Bosch HP",
+        halfRunWarningFormat = "⚠ Running schedule past 50%% (%d / %d min elapsed)",
+        middayWarning = "⚠ Midday Lock active (>= 12:00 CET)",
+        keepCurrentBtn = "Keep Current Schedule",
+        switchNewBtn = "Switch to New Schedule",
+        keptToast = "Kept current schedule untouched."
+    )
+
+    private val CHALLENGE_DE = ScheduleChallengeStrings(
+        modalTitleFormat = "Zeitplan-Abweichung — %s (%s)",
+        currentHeader = "AKTUELLER ZEITPLAN (WÄRMEPUMPE)",
+        newHeader = "NEUER BREAST-VORSCHLAG",
+        originBreastDb = "BREAST aktiv (DB)",
+        originManualHp = "Manuelle Änderung an Bosch WP",
+        originLegacyHp = "Aktiv auf Bosch WP",
+        halfRunWarningFormat = "⚠ Laufender Plan >50%% absolviert (%d / %d Min.)",
+        middayWarning = "⚠ Mittagssperre aktiv (>= 12:00 Uhr CET)",
+        keepCurrentBtn = "Aktuellen Plan behalten",
+        switchNewBtn = "Auf neuen Plan wechseln",
+        keptToast = "Aktueller Zeitplan beibehalten."
+    )
+
+    private val CHALLENGE_ZH = ScheduleChallengeStrings(
+        modalTitleFormat = "日程差异对比 — %s (%s)",
+        currentHeader = "当前热泵执行日程",
+        newHeader = "BREAST 新计算方案",
+        originBreastDb = "BREAST 已下发 (数据库)",
+        originManualHp = "博世控制器手动修改",
+        originLegacyHp = "博世热泵当前运行中",
+        halfRunWarningFormat = "⚠ 当前运行已过半 (%d / %d 分钟)",
+        middayWarning = "⚠ 午间锁定已生效 (>= 12:00 CET)",
+        keepCurrentBtn = "保留当前日程",
+        switchNewBtn = "切换为新方案",
+        keptToast = "已保留当前日程，未作更改。"
+    )
+
+    fun challengeStringsFor(lang: AppLanguage): ScheduleChallengeStrings {
+        return when (lang) {
+            AppLanguage.DE -> CHALLENGE_DE
+            AppLanguage.ZH -> CHALLENGE_ZH
+            AppLanguage.EN -> CHALLENGE_EN
         }
     }
 

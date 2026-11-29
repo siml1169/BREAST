@@ -6,6 +6,7 @@ import de.breast.auth.OAuthTokens
 import de.breast.auth.SingleKeyAuthManager
 import de.breast.auth.TokenStore
 import de.breast.daemon.AutoScheduleDaemon
+import de.breast.daemon.CurrentScheduleSource
 import de.breast.daemon.ScheduleStateStore
 import de.breast.daemon.ScheduleSyncState
 import de.breast.optimizer.BuildingEnergyBalanceModel
@@ -26,9 +27,12 @@ import de.breast.telemetry.EmpiricalDhwAnalyzer
 import de.breast.telemetry.EmpiricalDhwProfile
 import de.breast.telemetry.EmpiricalModulationAnalyzer
 import de.breast.telemetry.EmpiricalModulationProfile
+import de.breast.telemetry.EnforcedScheduleRecord
 import de.breast.telemetry.HeatPumpTelemetrySnapshot
 import de.breast.telemetry.HeatingCurveAnalyzer
 import de.breast.telemetry.SetbackHeatLossEstimator
+import de.breast.telemetry.TelemetryStore
+import de.breast.telemetry.TelemetryWindowAverage
 import de.breast.weather.HourlyWeatherForecast
 import de.breast.weather.WeatherForecastClient
 import de.breast.spot.SpotPriceClient
@@ -39,7 +43,11 @@ import de.breast.spot.ElectricityTariffConfig
 import de.breast.spot.TariffPricingModel
 import de.breast.spot.TimeOfUseTimetable
 import kotlinx.coroutines.runBlocking
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -1404,8 +1412,8 @@ class BreastCoreTest {
         // Total electricity consumed over 3.5h is ~1.8 - 2.5 kWh (~0.60 EUR), exactly matching the user's observed 2 kWh!
         assertTrue("Modulated power draw on mild day should be ~0.45-0.75 kW (was: ${win.estimatedAveragePowerKw})",
             win.estimatedAveragePowerKw in 0.40..0.75)
-        assertTrue("Total 3.5h electricity consumption should be ~1.5-2.6 kWh (was: ${win.estimatedElectricityKwh})",
-            win.estimatedElectricityKwh in 1.5..2.6)
+        assertTrue("Total 3.5h electricity consumption should be ~1.4-2.6 kWh (was: ${win.estimatedElectricityKwh})",
+            win.estimatedElectricityKwh in 1.4..2.6)
         assertTrue("Cost should be well under 1.00 EUR (was: ${win.estimatedWindowCostEuro})",
             win.estimatedWindowCostEuro < 1.00)
     }
@@ -2142,15 +2150,15 @@ class BreastCoreTest {
         // Assert that compressor does NOT run continuously for all 9.25h (555 min)
         assertTrue("Compressor active time should be between 3.5h and 6.5h (was: ${sim.activeCompressorMinutes / 60.0}h)",
             sim.activeCompressorMinutes in 210..390)
-        // Assert that active electrical power is ~0.45 - 0.55 kW (not 0.78 kW!)
-        assertTrue("Active power should be realistic ~0.45 - 0.55 kW (was: ${sim.averageActivePowerKw})",
-            sim.averageActivePowerKw in 0.45..0.55)
-        // Assert that window electricity is ~2.0 - 3.5 kWh (not 7.5 kWh!)
-        assertTrue("Window electricity should be ~2.0 - 3.5 kWh (was: ${sim.windowElectricityKwh})",
-            sim.windowElectricityKwh in 2.0..3.5)
-        // Assert that cost is ~1.20 - 1.90 EUR (not 3.99 EUR!)
-        assertTrue("Window cost should be ~1.20 - 1.90 EUR (was: ${sim.windowCostEuro})",
-            sim.windowCostEuro in 1.20..1.90)
+        // Assert that active electrical power follows linear 1.84 kW * mod% + parasitic baseline (~0.72 kW at 36.4% mod)
+        assertTrue("Active power should be realistic ~0.45 - 0.75 kW (was: ${sim.averageActivePowerKw})",
+            sim.averageActivePowerKw in 0.45..0.75)
+        // Assert that window electricity is ~2.0 - 4.6 kWh (4.31 kWh at 0.72 kW under 1.84 kW 8A single-phase linear scaling)
+        assertTrue("Window electricity should be ~2.0 - 4.6 kWh (was: ${sim.windowElectricityKwh})",
+            sim.windowElectricityKwh in 2.0..4.6)
+        // Assert that cost is ~1.20 - 2.50 EUR (2.30 EUR at 53.4 ct/kWh peak rate)
+        assertTrue("Window cost should be ~1.20 - 2.50 EUR (was: ${sim.windowCostEuro})",
+            sim.windowCostEuro in 1.20..2.50)
     }
 
     private class InMemoryThermalParametersStore(
@@ -2250,9 +2258,9 @@ class BreastCoreTest {
         assertEquals("2026-11-06", store.lastLearnedPowerDate)
 
         // Previous power was 0.70 kW. Measured draw was 0.50 kW.
-        // Inferred P_ref is ~0.61 kW. With 20% EMA, updated power should nudge down:
+        // Under linear modulation scaling (35%/50% = 0.70x), inferred P_ref is ~0.693 kW; 20% EMA nudges down:
         assertTrue("Updated power should nudge down smoothly (was: ${store.estimatedPowerKw})",
-            store.estimatedPowerKw in 0.65..0.69)
+            store.estimatedPowerKw in 0.65..0.699)
 
         // Re-running with same date must deduplicate without double-counting:
         val resDup = observer.observeCycle(
@@ -3606,21 +3614,23 @@ class BreastCoreTest {
         val winWithout = planWithout!!.sharedWindows.first()
         val winWith = planWith!!.sharedWindows.first()
 
-        assertEquals("DHW allocation should add exactly 1.90 kWh to window electricity",
-            winWithout.estimatedElectricityKwh + 1.90, winWith.estimatedElectricityKwh, 0.05)
-        assertEquals("DHW allocation is captured in estimatedDhwElectricityKwh",
-            1.90, planWith.estimatedDhwElectricityKwh, 0.05)
-        assertEquals("DHW allocation should add exactly 1.90 kWh to daily electricity total",
-            planWithout.estimatedDailyTotalElectricityKwh + 1.90, planWith.estimatedDailyTotalElectricityKwh, 0.05)
-
-        // At 30 ct/kWh, 1.90 kWh = 0.57 EUR
-        val expectedDhwCost = 1.90 * 0.30
-        assertEquals("DHW allocation should add estimated DHW cost to window cost",
-            winWithout.estimatedWindowCostEuro + expectedDhwCost, winWith.estimatedWindowCostEuro, 0.02)
-        assertEquals("DHW allocation is captured in estimatedDhwCostEuro",
-            expectedDhwCost, planWith.estimatedDhwCostEuro, 0.02)
-        assertEquals("DHW allocation should add estimated DHW cost to daily cost total",
-            planWithout.estimatedDailyTotalCostEuro + expectedDhwCost, planWith.estimatedDailyTotalCostEuro, 0.02)
+        // Single-compressor 3-way diverter valve pauses CH during DHW slots -> no double counting!
+        assertTrue("DHW allocation must be captured cleanly in estimatedDhwElectricityKwh (was: ${planWith.estimatedDhwElectricityKwh})",
+            planWith.estimatedDhwElectricityKwh > 0.5)
+        assertTrue("Space heating window electricity with DHW diverter must be less than or equal to without DHW (no double counting)",
+            winWith.estimatedElectricityKwh < winWithout.estimatedElectricityKwh)
+        assertEquals(
+            "24h total electricity equals CH + DHW + Setback without double counting",
+            planWith.estimatedElectricityKwh + planWith.estimatedDhwElectricityKwh + planWith.estimatedSetbackElectricityKwh,
+            planWith.estimatedDailyTotalElectricityKwh,
+            0.05
+        )
+        assertEquals(
+            "24h total cost equals CH + DHW + Setback cost without double counting",
+            planWith.estimatedDailyCostEuro + planWith.estimatedDhwCostEuro + planWith.estimatedSetbackCostEuro,
+            planWith.estimatedDailyTotalCostEuro,
+            0.02
+        )
 
         assertTrue("Physics audit must document DHW allocation",
             planWith.physicsBreakdown!!.contains("Domestic Hot Water (DHW Model)"))
@@ -3968,15 +3978,908 @@ class BreastCoreTest {
         assertTrue("Modulation should be ~76-78% (was: ${sim.averageModulationPct}%)",
             sim.averageModulationPct in 75.0..78.5)
 
-        // Power draw is ~0.90 - 1.00 kW
-        assertTrue("Active electrical power should be ~0.90 to 1.05 kW (was: ${sim.averageActivePowerKw} kW)",
-            sim.averageActivePowerKw in 0.90..1.05)
+        // Power draw under linear single-phase scaling is ~0.90 - 1.15 kW
+        assertTrue("Active electrical power should be ~0.90 to 1.15 kW (was: ${sim.averageActivePowerKw} kW)",
+            sim.averageActivePowerKw in 0.90..1.15)
 
-        // Window electricity reflects the full 10-hour physical run (~9.0 - 10.5 kWh), eliminating under-prediction delusion
+        // Window electricity reflects the full 10-hour physical run (~9.0 - 11.5 kWh)
         assertTrue("Window electricity should accurately reflect full runtime (was: ${sim.windowElectricityKwh} kWh)",
-            sim.windowElectricityKwh in 9.0..10.5)
+            sim.windowElectricityKwh in 9.0..11.5)
 
         // Verify that passing targetDailyThermalEnergyNeedKwh = null leaves compressorActive intact
         assertTrue("Simulator correctly models continuous physical heating", sim.totalElectricityKwh > 9.0)
+    }
+
+    @Test
+    fun `HeatPumpTelemetrySnapshot classifies frost regime heating as active heating and reverse-cycle as defrost`() {
+        val frostHeatingSnap = HeatPumpTelemetrySnapshot(
+            timestampIso = "2026-11-12T06:00:00Z",
+            epochSeconds = 1794463200L,
+            outdoorTempC = 3.5,
+            supplyTempC = 25.0,
+            returnTempC = 22.8,
+            condenserTempC = 26.0,
+            modulationPct = 42.0,
+            demand = "frost",
+            chStatus = "on"
+        )
+        assertTrue("Frost regime space heating with supply > return must be isHeatingActive", frostHeatingSnap.isHeatingActive)
+        assertFalse("Frost regime space heating with supply > return must NOT be isDefrostActive", frostHeatingSnap.isDefrostActive)
+
+        val reverseCycleDefrostSnap = HeatPumpTelemetrySnapshot(
+            timestampIso = "2026-11-12T06:15:00Z",
+            epochSeconds = 1794464100L,
+            outdoorTempC = 1.5,
+            supplyTempC = 21.0,
+            returnTempC = 22.0,
+            condenserTempC = 23.0,
+            modulationPct = 65.0,
+            demand = "frost",
+            chStatus = "on"
+        )
+        assertTrue("Reverse-cycle supply < return - 0.2 K must be isDefrostActive", reverseCycleDefrostSnap.isDefrostActive)
+        assertFalse("Reverse-cycle defrost must NOT be isHeatingActive", reverseCycleDefrostSnap.isHeatingActive)
+    }
+
+    @Test
+    fun `ControlUnitSimulator applies single-phase 8A 1_84 kW linear power law and pauses CH during DHW diverter slots`() {
+        val sim = ControlUnitSimulator(
+            ratedMaxElecPowerKw = 1.84,
+            parasiticBaselinePowerKw = 0.05,
+            estimatedElectricalPowerKw = 0.92
+        )
+
+        val p50 = sim.predictElectricalPowerKw(modulationPct = 50.0, outdoorTempC = 8.0)
+        assertEquals(0.92 + 0.05, p50, 1e-3)
+
+        val p48 = sim.predictElectricalPowerKw(modulationPct = 48.0, outdoorTempC = 8.0)
+        assertEquals(1.84 * 0.48 + 0.05, p48, 1e-3)
+
+        val temps = DoubleArray(24) { 4.5 }
+        val prices = DoubleArray(96) { 30.0 }
+        // Comfort 10:00..18:00 (slots 40..72 = 8h); DHW runs 13:30..15:15 (slots 54..61 = 7 slots = 1.75h)
+        val dhwSlots = (54 until 61).toSet()
+        val res = sim.simulateSchedule(
+            comfortStartMinute = 600,
+            comfortEndMinute = 1080,
+            hourlyTemps = temps,
+            slotGrossCtPerKwh = prices,
+            rasterMinutes = 15,
+            initialReturnTempC = 22.5,
+            dhwSlotIndices = dhwSlots
+        )
+
+        // During 7 DHW slots, CH runtime stops (32 - 7 = 25 CH slots = 375 min max)
+        assertTrue("Active CH minutes must exclude DHW slots (<= 375, was ${res.activeCompressorMinutes})",
+            res.activeCompressorMinutes <= 375)
+        val expectedDhwKwh = 7 * 0.25 * p48
+        assertEquals(expectedDhwKwh, res.dhwElectricityKwh, 0.02)
+        val expectedTotalKwh = res.simulatedSlots.sumOf { it.electricityKwh }
+        assertEquals(expectedTotalKwh, res.totalElectricityKwh, 1e-4)
+    }
+
+    @Test
+    fun `HolisticScheduleOptimizer schedules dedicated budget-efficiency DHW 105-135 min when live tank temp is low`() {
+        val date = LocalDate.of(2026, 11, 13) // Friday
+        val dayStart = date.atStartOfDay(SpotPriceClient.BERLIN_ZONE).toInstant().epochSecond
+        val tariff = VattenfallTariffConfig(vatRate = 0.19, regionalSurchargeGrossCtPerKwh = 21.01)
+
+        // Cheap solar trough 11:00..15:00
+        val slots = (0 until 24).map { h ->
+            val net = if (h in 11..15) 6.0 else 18.0
+            SpotPriceSlot(
+                startEpochSeconds = dayStart + h * 3600L,
+                endEpochSeconds = dayStart + (h + 1) * 3600L,
+                spotEurPerMwh = net * 10.0,
+                spotNetCtPerKwh = net,
+                totalGrossCtPerKwh = tariff.computeGrossCtPerKwh(net * 10.0)
+            )
+        }
+        val weather = (0 until 24).map { h ->
+            HourlyWeatherForecast(
+                dateTime = String.format(java.util.Locale.US, "2026-11-13T%02d:00", h),
+                outdoorTempC = if (h in 11..15) 8.5 else 3.5
+            )
+        }
+
+        val opt = HolisticScheduleOptimizer(
+            config = HolisticOptimizationConfig(
+                targetHeatingTempC = 21.5,
+                targetDailyRuntimeHours = 7.0,
+                decoupleDhwScheduleEnabled = true,
+                dhwModelingEnabled = true,
+                liveDhwTankTempC = 42.4,
+                preference = OptimizationPreference.COMFORT
+            )
+        )
+        val plan = opt.buildSchedule(date, slots, weather)!!
+        val totalDhwMinutes = plan.dhwWindows.sumOf { it.durationMinutes }
+        assertTrue("DHW total scheduled duration should be 105..135 min when tank is <= 43C (was $totalDhwMinutes min)",
+            totalDhwMinutes in 105..135)
+        assertTrue("DHW must target midday low-price warm trough",
+            plan.dhwWindows.any { it.startMinutes >= 600 && it.endMinutes <= 960 })
+        assertTrue("Physics breakdown reports rated 1.84 kW single-phase power",
+            plan.physicsBreakdown?.contains("1.84 kW") == true)
+    }
+
+    private class InMemoryTelemetryStore : TelemetryStore {
+        val snapshots = mutableListOf<HeatPumpTelemetrySnapshot>()
+        val enforcedSchedules = mutableListOf<EnforcedScheduleRecord>()
+        private var nextId = 1L
+
+        override suspend fun recordSnapshot(snapshot: HeatPumpTelemetrySnapshot) {
+            snapshots.add(snapshot)
+        }
+
+        override suspend fun getRecentSnapshots(limit: Int): List<HeatPumpTelemetrySnapshot> =
+            snapshots.takeLast(limit)
+
+        override suspend fun getSnapshotsSince(epochSeconds: Long): List<HeatPumpTelemetrySnapshot> =
+            snapshots.filter { it.epochSeconds >= epochSeconds }
+
+        override suspend fun getSnapshotsForDate(dateStr: String): List<HeatPumpTelemetrySnapshot> =
+            snapshots.filter { it.timestampIso.startsWith(dateStr) }
+
+        override suspend fun getSnapshotCount(): Int = snapshots.size
+        override suspend fun clearAll() {
+            snapshots.clear()
+            enforcedSchedules.clear()
+        }
+
+        override suspend fun purgeSnapshotsWithSetpointAbove(thresholdC: Double): Int = 0
+        override suspend fun exportAsCsv(): String = ""
+        override suspend fun exportAsJson(): String = "[]"
+        override suspend fun computeWindowAverages(limit: Int): TelemetryWindowAverage? = null
+
+        override suspend fun recordEnforcedSchedule(record: EnforcedScheduleRecord) {
+            val existing = enforcedSchedules.lastOrNull {
+                it.targetDate == record.targetDate && it.status == EnforcedScheduleRecord.STATUS_ENFORCED
+            }
+            if (existing != null &&
+                existing.hcSignature == record.hcSignature &&
+                kotlin.math.abs(existing.targetTempC - record.targetTempC) < 0.05 &&
+                existing.preferenceId == record.preferenceId
+            ) {
+                return
+            }
+            for (i in enforcedSchedules.indices) {
+                if (enforcedSchedules[i].targetDate == record.targetDate &&
+                    enforcedSchedules[i].status == EnforcedScheduleRecord.STATUS_ENFORCED
+                ) {
+                    enforcedSchedules[i] = enforcedSchedules[i].copy(status = EnforcedScheduleRecord.STATUS_SUPERSEDED)
+                }
+            }
+            enforcedSchedules.add(record.copy(id = nextId++))
+        }
+
+        override suspend fun getLatestEnforcedSchedule(targetDate: String): EnforcedScheduleRecord? =
+            enforcedSchedules.lastOrNull {
+                it.targetDate == targetDate && it.status == EnforcedScheduleRecord.STATUS_ENFORCED
+            }
+
+        override suspend fun getEnforcedSchedules(limit: Int): List<EnforcedScheduleRecord> =
+            enforcedSchedules.sortedByDescending { it.id }.take(limit)
+    }
+
+    private fun buildMockBoschEnv(
+        initialHcPointsJson: String,
+        hcMode: String = "auto",
+        comfortTempC: Double = 21.0
+    ): Triple<OkHttpClient, MutableList<Pair<String, String>>, PointTApiClient> {
+        val putRequests = mutableListOf<Pair<String, String>>()
+        val jsonMedia = "application/json".toMediaType()
+        val client = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                val path = req.url.encodedPath
+                val method = req.method
+                if (method == "PUT") {
+                    val buf = okio.Buffer()
+                    req.body?.writeTo(buf)
+                    putRequests.add(path to buf.readUtf8())
+                    return@addInterceptor Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(204)
+                        .message("No Content")
+                        .body("".toResponseBody(null))
+                        .build()
+                }
+                val (code, body) = when {
+                    path.endsWith("/gateways") -> 200 to """[{"deviceId":"gw-test-1","deviceType":"k30"}]"""
+                    path.endsWith("/heatingCircuits/hc1/activeSwitchProgram") -> 200 to """{"id":"/heatingCircuits/hc1/activeSwitchProgram","value":"A"}"""
+                    path.endsWith("/dhwCircuits/dhw1/activeSwitchProgram") -> 200 to """{"id":"/dhwCircuits/dhw1/activeSwitchProgram","value":"A"}"""
+                    path.endsWith("/heatingCircuits/hc1/switchPrograms/A") -> 200 to """{"id":"/heatingCircuits/hc1/switchPrograms/A","type":"switchProgram","maxNbOfSwitchPoints":42,"maxNbOfSwitchPointsPerDay":6,"switchPointTimeRaster":15,"writeable":1,"switchPoints":$initialHcPointsJson}"""
+                    path.endsWith("/dhwCircuits/dhw1/switchPrograms/A") -> 200 to """{"id":"/dhwCircuits/dhw1/switchPrograms/A","type":"switchProgram","maxNbOfSwitchPoints":42,"maxNbOfSwitchPointsPerDay":6,"switchPointTimeRaster":15,"writeable":1,"switchPoints":[{"dayOfWeek":"Su","setpoint":"high","time":135},{"dayOfWeek":"Su","setpoint":"off","time":690}]}"""
+                    path.endsWith("/heatingCircuits/hc1/operationMode") -> 200 to """{"id":"/heatingCircuits/hc1/operationMode","value":"$hcMode"}"""
+                    path.endsWith("/heatingCircuits/hc1/temperatureLevels/comfort2") -> 200 to """{"id":"/heatingCircuits/hc1/temperatureLevels/comfort2","value":$comfortTempC}"""
+                    path.endsWith("/heatingCircuits/hc1/temperatureLevels/eco") -> 200 to """{"id":"/heatingCircuits/hc1/temperatureLevels/eco","value":17.0}"""
+                    else -> 404 to "{}"
+                }
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(code)
+                    .message(if (code == 200) "OK" else "Not Found")
+                    .body(body.toResponseBody(jsonMedia))
+                    .build()
+            }
+            .build()
+        val auth = SingleKeyAuthManager(client, object : TokenStore {
+            override suspend fun saveTokens(tokens: OAuthTokens) {}
+            override suspend fun loadTokens(): OAuthTokens = OAuthTokens("fake_access", "fake_refresh", expiresIn = 360000L)
+            override suspend fun clearTokens() {}
+            override suspend fun savePendingPkceVerifier(verifier: String) {}
+            override suspend fun loadPendingPkceVerifier(): String? = null
+        })
+        return Triple(client, putRequests, PointTApiClient(client, auth))
+    }
+
+    private fun buildSpotDay(date: LocalDate, cheapStartHour: Int, cheapEndHour: Int): List<SpotPriceSlot> {
+        val zone = SpotPriceClient.BERLIN_ZONE
+        val dayStart = date.atStartOfDay(zone).toInstant().epochSecond
+        val tariff = VattenfallTariffConfig(vatRate = 0.19, regionalSurchargeGrossCtPerKwh = 18.50)
+        return (0 until 24).map { h ->
+            val spotEur = if (h in cheapStartHour..cheapEndHour) 20.0 else 180.0
+            SpotPriceSlot(
+                startEpochSeconds = dayStart + h * 3600L,
+                endEpochSeconds = dayStart + (h + 1) * 3600L,
+                spotEurPerMwh = spotEur,
+                spotNetCtPerKwh = spotEur / 10.0,
+                totalGrossCtPerKwh = tariff.computeGrossCtPerKwh(spotEur)
+            )
+        }
+    }
+
+    private fun testScheduler(hours: Double = 5.0, tempC: Double = 21.0) = SwitchProgramScheduler(
+        SwitchScheduleConfig(
+            targetOperationHoursPerDay = hours,
+            temperatureSlider = HeatingTemperatureSlider(currentValueC = tempC)
+        )
+    )
+
+    @Test
+    fun `ScheduleChallengeStrings localization is non-blank across EN, DE, and ZH`() {
+        for (lang in de.breast.auth.AppLanguage.entries) {
+            val s = de.breast.ui.BreastI18n.challengeStringsFor(lang)
+            assertTrue(s.modalTitleFormat.isNotBlank())
+            assertTrue(s.currentHeader.isNotBlank())
+            assertTrue(s.newHeader.isNotBlank())
+            assertTrue(s.originBreastDb.isNotBlank())
+            assertTrue(s.originManualHp.isNotBlank())
+            assertTrue(s.originLegacyHp.isNotBlank())
+            assertTrue(s.halfRunWarningFormat.isNotBlank())
+            assertTrue(s.middayWarning.isNotBlank())
+            assertTrue(s.keepCurrentBtn.isNotBlank())
+            assertTrue(s.switchNewBtn.isNotBlank())
+            assertTrue(s.keptToast.isNotBlank())
+        }
+    }
+
+    @Test
+    fun `AutoScheduleDaemon strict background enforces tomorrow once on Day-Ahead publish and deduplicates DB`() = runBlocking {
+        val today = LocalDate.of(2026, 11, 15) // Sunday
+        val tomorrow = LocalDate.of(2026, 11, 16) // Monday
+        val todayStr = today.toString()
+        val tomorrowStr = tomorrow.toString()
+
+        val telemetryStore = InMemoryTelemetryStore()
+        telemetryStore.recordEnforcedSchedule(
+            EnforcedScheduleRecord(
+                targetDate = todayStr,
+                dayOfWeekCode = "Su",
+                hcSignature = "135:comfort2;690:eco",
+                startMinute = 135,
+                endMinute = 690,
+                durationMinutes = 555,
+                targetTempC = 21.0,
+                enforcedAtIso = "2026-11-14T13:05:00+01:00"
+            )
+        )
+
+        val stateStore = object : ScheduleStateStore {
+            var state = ScheduleSyncState(
+                lastSyncedTodayDate = todayStr,
+                appliedScheduleSignatures = mapOf("Su" to "135:comfort2;690:eco"),
+                todayWindowSummary = "02:15 – 11:30  (9.3 h)"
+            )
+            override suspend fun loadState(): ScheduleSyncState = state
+            override suspend fun saveState(state: ScheduleSyncState) { this.state = state }
+        }
+
+        val initialHpJson = """[{"dayOfWeek":"Su","setpoint":"comfort2","time":135},{"dayOfWeek":"Su","setpoint":"eco","time":690}]"""
+        val (client, putRequests, pointT) = buildMockBoschEnv(initialHpJson)
+
+        var currentSlots = buildSpotDay(today, 2, 11) + buildSpotDay(tomorrow, 1, 6)
+        val spotClient = object : SpotPriceClient(client) {
+            override suspend fun fetchDayAheadPrices(startDate: LocalDate, endDate: LocalDate, sources: List<SpotPriceSource>) = currentSlots
+        }
+
+        val daemon = AutoScheduleDaemon(
+            spotClient = spotClient,
+            pointTClient = pointT,
+            scheduler = testScheduler(),
+            stateStore = stateStore,
+            telemetryStore = telemetryStore,
+            dryRun = false
+        )
+
+        val res1 = daemon.runHourlyCheckCycle(
+            now = ZonedDateTime.of(2026, 11, 15, 13, 10, 0, 0, SpotPriceClient.BERLIN_ZONE),
+            forcePush = false,
+            interactiveChallengeCheck = false
+        )
+        assertTrue("Tomorrow should be pushed in strict background when Day-Ahead arrives", res1.pushedToHeatPump)
+        assertEquals(listOf(tomorrowStr), res1.syncedDates)
+        assertTrue("DB must now hold ENFORCED schedule for $tomorrowStr", telemetryStore.getLatestEnforcedSchedule(tomorrowStr) != null)
+        assertTrue("PUTs should execute for tomorrow switchProgram", putRequests.any { it.first.contains("/switchPrograms/A") })
+
+        putRequests.clear()
+        // Even if prices shift at 14:00, background MUST NOT challenge or overwrite already-enforced tomorrow!
+        currentSlots = buildSpotDay(today, 2, 11) + buildSpotDay(tomorrow, 12, 17)
+        val res2 = daemon.runHourlyCheckCycle(
+            now = ZonedDateTime.of(2026, 11, 15, 14, 10, 0, 0, SpotPriceClient.BERLIN_ZONE),
+            forcePush = false,
+            interactiveChallengeCheck = false
+        )
+        assertFalse("Strict background must NOT re-push already-enforced $tomorrowStr", res2.pushedToHeatPump)
+        assertTrue("Strict background must perform zero PUTs when dates are already in DB", putRequests.isEmpty())
+    }
+
+    @Test
+    fun `AutoScheduleDaemon strict background pauses when live HP switch points differ from DB`() = runBlocking {
+        val today = LocalDate.of(2026, 11, 15)
+        val tomorrow = LocalDate.of(2026, 11, 16)
+        val telemetryStore = InMemoryTelemetryStore()
+        telemetryStore.recordEnforcedSchedule(
+            EnforcedScheduleRecord(
+                targetDate = today.toString(),
+                dayOfWeekCode = "Su",
+                hcSignature = "135:comfort2;690:eco",
+                startMinute = 135,
+                endMinute = 690,
+                durationMinutes = 555,
+                targetTempC = 21.0,
+                enforcedAtIso = "2026-11-14T13:05:00+01:00"
+            )
+        )
+        val stateStore = object : ScheduleStateStore {
+            var state = ScheduleSyncState(
+                lastSyncedTodayDate = today.toString(),
+                appliedScheduleSignatures = mapOf("Su" to "135:comfort2;690:eco")
+            )
+            override suspend fun loadState(): ScheduleSyncState = state
+            override suspend fun saveState(state: ScheduleSyncState) { this.state = state }
+        }
+
+        // HP has been manually changed on controller to 03:00-12:00 (180..720)
+        val modifiedHpJson = """[{"dayOfWeek":"Su","setpoint":"comfort2","time":180},{"dayOfWeek":"Su","setpoint":"eco","time":720}]"""
+        val (client, putRequests, pointT) = buildMockBoschEnv(modifiedHpJson)
+        val spotClient = object : SpotPriceClient(client) {
+            override suspend fun fetchDayAheadPrices(startDate: LocalDate, endDate: LocalDate, sources: List<SpotPriceSource>) =
+                buildSpotDay(today, 2, 11) + buildSpotDay(tomorrow, 1, 6)
+        }
+
+        val daemon = AutoScheduleDaemon(
+            spotClient = spotClient,
+            pointTClient = pointT,
+            scheduler = testScheduler(),
+            stateStore = stateStore,
+            telemetryStore = telemetryStore,
+            dryRun = false
+        )
+        val res = daemon.runHourlyCheckCycle(
+            now = ZonedDateTime.of(2026, 11, 15, 13, 15, 0, 0, SpotPriceClient.BERLIN_ZONE),
+            forcePush = false,
+            interactiveChallengeCheck = false
+        )
+        assertFalse("Background must abort before pushing when HP manually edited", res.pushedToHeatPump)
+        assertTrue("Zero PUTs on manual HP adjustment", putRequests.isEmpty())
+        assertTrue("manualAdjustmentDetected must be set", stateStore.loadState().manualAdjustmentDetected)
+    }
+
+    @Test
+    fun `AutoScheduleDaemon foreground interactiveChallengeCheck detects MANUAL_OVERRIDE and enforces after confirmation`() = runBlocking {
+        val today = LocalDate.of(2026, 11, 15) // Sunday
+        val tomorrow = LocalDate.of(2026, 11, 16) // Monday
+        val todayStr = today.toString()
+        val tomorrowStr = tomorrow.toString()
+
+        val telemetryStore = InMemoryTelemetryStore()
+        telemetryStore.recordEnforcedSchedule(
+            EnforcedScheduleRecord(
+                targetDate = todayStr,
+                dayOfWeekCode = "Su",
+                hcSignature = "135:comfort2;690:eco",
+                startMinute = 135,
+                endMinute = 690,
+                durationMinutes = 555,
+                targetTempC = 21.0,
+                enforcedAtIso = "2026-11-14T13:05:00+01:00"
+            )
+        )
+        val stateStore = object : ScheduleStateStore {
+            var state = ScheduleSyncState(
+                lastSyncedTodayDate = todayStr,
+                appliedScheduleSignatures = mapOf("Su" to "135:comfort2;690:eco")
+            )
+            override suspend fun loadState(): ScheduleSyncState = state
+            override suspend fun saveState(state: ScheduleSyncState) { this.state = state }
+        }
+
+        val modifiedHpJson = """[{"dayOfWeek":"Su","setpoint":"comfort2","time":180},{"dayOfWeek":"Su","setpoint":"eco","time":720}]"""
+        val (client, putRequests, pointT) = buildMockBoschEnv(modifiedHpJson)
+        val spotClient = object : SpotPriceClient(client) {
+            override suspend fun fetchDayAheadPrices(startDate: LocalDate, endDate: LocalDate, sources: List<SpotPriceSource>) =
+                buildSpotDay(today, 12, 16) + buildSpotDay(tomorrow, 1, 6)
+        }
+        val daemon = AutoScheduleDaemon(
+            spotClient = spotClient,
+            pointTClient = pointT,
+            scheduler = testScheduler(),
+            stateStore = stateStore,
+            telemetryStore = telemetryStore,
+            dryRun = false
+        )
+
+        // Step 1: Foreground check before approval -> auto-syncs fresh tomorrow, raises MANUAL_OVERRIDE challenge for today!
+        val resPrompt = daemon.runHourlyCheckCycle(
+            now = ZonedDateTime.of(2026, 11, 15, 13, 15, 0, 0, SpotPriceClient.BERLIN_ZONE),
+            forcePush = true,
+            interactiveChallengeCheck = true,
+            approvedChallengeDates = emptySet()
+        )
+        assertTrue("Fresh tomorrow without DB row should auto-enforce without modal", resPrompt.syncedDates.contains(tomorrowStr))
+        assertFalse("Modified today must await user approval instead of pushing", resPrompt.syncedDates.contains(todayStr))
+        val todayChallenge = resPrompt.pendingChallenges.firstOrNull { it.targetDate == todayStr }
+        assertNotNull("Expected ScheduleChallenge for $todayStr", todayChallenge)
+        assertEquals(CurrentScheduleSource.MANUAL_OVERRIDE, todayChallenge!!.currentSource)
+
+        // Step 2: User clicks "Switch to New Schedule" -> approvedChallengeDates contains todayStr
+        putRequests.clear()
+        val resApproved = daemon.runHourlyCheckCycle(
+            now = ZonedDateTime.of(2026, 11, 15, 13, 16, 0, 0, SpotPriceClient.BERLIN_ZONE),
+            forcePush = true,
+            interactiveChallengeCheck = true,
+            approvedChallengeDates = setOf(todayStr)
+        )
+        assertTrue("Approved today challenge must now push to HP", resApproved.syncedDates.contains(todayStr))
+        assertTrue("Switch program PUT must execute after user confirmation", putRequests.any { it.first.contains("/switchPrograms/A") })
+        val history = telemetryStore.getEnforcedSchedules()
+        assertEquals("Old DB row for $todayStr should be SUPERSEDED",
+            1, history.count { it.targetDate == todayStr && it.status == EnforcedScheduleRecord.STATUS_SUPERSEDED })
+        assertEquals("New DB row for $todayStr should be ENFORCED",
+            1, history.count { it.targetDate == todayStr && it.status == EnforcedScheduleRecord.STATUS_ENFORCED })
+    }
+
+    @Test
+    fun `AutoScheduleDaemon interactiveChallengeCheck emits BREAST_DB half-run challenge without overwriting HP`() = runBlocking {
+        val today = LocalDate.of(2026, 11, 15) // Sunday
+        val tomorrow = LocalDate.of(2026, 11, 16)
+        val todayStr = today.toString()
+
+        // Active BREAST DB window 00:00..06:00 (0..360); check at 09:30 (570 >= half-run 180, before midday 12:00)
+        val dbSig = "0:comfort2;360:eco"
+        val telemetryStore = InMemoryTelemetryStore()
+        telemetryStore.recordEnforcedSchedule(
+            EnforcedScheduleRecord(
+                targetDate = todayStr,
+                dayOfWeekCode = "Su",
+                hcSignature = dbSig,
+                startMinute = 0,
+                endMinute = 360,
+                durationMinutes = 360,
+                targetTempC = 21.0,
+                enforcedAtIso = "2026-11-14T13:00:00+01:00"
+            )
+        )
+        val stateStore = object : ScheduleStateStore {
+            var state = ScheduleSyncState(
+                lastSyncedTodayDate = todayStr,
+                appliedScheduleSignatures = mapOf("Su" to dbSig)
+            )
+            override suspend fun loadState(): ScheduleSyncState = state
+            override suspend fun saveState(state: ScheduleSyncState) { this.state = state }
+        }
+        val hpJson = """[{"dayOfWeek":"Su","setpoint":"comfort2","time":0},{"dayOfWeek":"Su","setpoint":"eco","time":360}]"""
+        val (client, putRequests, pointT) = buildMockBoschEnv(hpJson)
+        val spotClient = object : SpotPriceClient(client) {
+            override suspend fun fetchDayAheadPrices(startDate: LocalDate, endDate: LocalDate, sources: List<SpotPriceSource>) =
+                buildSpotDay(today, 12, 16) + buildSpotDay(tomorrow, 1, 6)
+        }
+        val daemon = AutoScheduleDaemon(
+            spotClient = spotClient,
+            pointTClient = pointT,
+            scheduler = testScheduler(),
+            stateStore = stateStore,
+            telemetryStore = telemetryStore,
+            dryRun = false
+        )
+
+        val res = daemon.runHourlyCheckCycle(
+            now = ZonedDateTime.of(2026, 11, 15, 9, 30, 0, 0, SpotPriceClient.BERLIN_ZONE),
+            forcePush = true,
+            interactiveChallengeCheck = true
+        )
+        val todayChallenge = res.pendingChallenges.firstOrNull { it.targetDate == todayStr }
+        assertNotNull("Expected BREAST_DB challenge for $todayStr", todayChallenge)
+        assertEquals(CurrentScheduleSource.BREAST_DB, todayChallenge!!.currentSource)
+        assertTrue("Half-runtime warning flag must be true at 09:30 for 00:00-06:00", todayChallenge.isHalfRunTimeReached)
+        assertFalse("Protected today must not be written before user confirms", res.syncedDates.contains(todayStr))
+        assertTrue("Zero PUTs when only pending challenge exists and tomorrow empty/unaudited or ensure no Su write",
+            putRequests.none { it.second.contains("12:00") })
+    }
+
+    @Test
+    fun `AutoScheduleDaemon heals drifted todayWindowSummary when SwitchProgramScheduler protects live HP schedule`() = runBlocking {
+        val today = LocalDate.of(2026, 11, 15) // Sunday
+        val tomorrow = LocalDate.of(2026, 11, 16)
+        val todayStr = today.toString()
+
+        // Simulate the 07:59 bug state: state.todayWindowSummary had leaked 13:30-23:30, while HP & DB held 02:15-11:30
+        val telemetryStore = InMemoryTelemetryStore()
+        telemetryStore.recordEnforcedSchedule(
+            EnforcedScheduleRecord(
+                targetDate = todayStr,
+                dayOfWeekCode = "Su",
+                hcSignature = "135:comfort2;690:eco",
+                startMinute = 135,
+                endMinute = 690,
+                durationMinutes = 555,
+                targetTempC = 21.0,
+                summaryText = "02:15 – 11:30  (9.3 h)\nTarget 21.0 °C",
+                enforcedAtIso = "2026-11-14T13:05:00+01:00"
+            )
+        )
+        val stateStore = object : ScheduleStateStore {
+            var state = ScheduleSyncState(
+                lastSyncedTodayDate = todayStr,
+                appliedScheduleSignatures = mapOf("Su" to "135:comfort2;690:eco"),
+                todayWindowSummary = "13:30 – 23:30  (10.0 h)"
+            )
+            override suspend fun loadState(): ScheduleSyncState = state
+            override suspend fun saveState(state: ScheduleSyncState) { this.state = state }
+        }
+        val liveHpJson = """[{"dayOfWeek":"Su","setpoint":"comfort2","time":135},{"dayOfWeek":"Su","setpoint":"eco","time":690}]"""
+        val (client, _, pointT) = buildMockBoschEnv(liveHpJson)
+        val spotClient = object : SpotPriceClient(client) {
+            override suspend fun fetchDayAheadPrices(startDate: LocalDate, endDate: LocalDate, sources: List<SpotPriceSource>) =
+                buildSpotDay(today, 13, 22) + buildSpotDay(tomorrow, 1, 6)
+        }
+        val daemon = AutoScheduleDaemon(
+            spotClient = spotClient,
+            pointTClient = pointT,
+            scheduler = testScheduler(),
+            stateStore = stateStore,
+            telemetryStore = telemetryStore,
+            dryRun = false
+        )
+
+        val res = daemon.runHourlyCheckCycle(
+            now = ZonedDateTime.of(2026, 11, 15, 13, 30, 0, 0, SpotPriceClient.BERLIN_ZONE),
+            forcePush = true,
+            interactiveChallengeCheck = false
+        )
+        assertFalse("Midday-protected today must not be in syncedDates", res.syncedDates.contains(todayStr))
+        val healedSummary = stateStore.loadState().todayWindowSummary.orEmpty()
+        assertTrue("Drifted todayWindowSummary must heal to DB/live 02:15 – 11:30 (was: $healedSummary)",
+            healedSummary.startsWith("02:15"))
+    }
+
+    @Test
+    fun `AutoScheduleDaemon reconcileStateForDay promotes yesterday tomorrow slot and clears stale dates`() {
+        val yesterdayState = ScheduleSyncState(
+            lastSyncedTodayDate = "2026-11-18",
+            todayWindowSummary = "03:00 – 08:00  (5.0 h)",
+            todayPhysicsBreakdown = "Nov18 Physics",
+            todayWindowEndMinute = 480,
+            lastSyncedTomorrowDate = "2026-11-19",
+            tomorrowWindowSummary = "01:30 – 06:30  (5.0 h)",
+            tomorrowPhysicsBreakdown = "Nov19 Physics",
+            tomorrowWindowEndMinute = 390
+        )
+
+        val rolled = AutoScheduleDaemon.reconcileStateForDay(
+            state = yesterdayState,
+            todayStr = "2026-11-19",
+            tomorrowStr = "2026-11-20"
+        )
+        assertEquals("2026-11-19", rolled.lastSyncedTodayDate)
+        assertEquals("01:30 – 06:30  (5.0 h)", rolled.todayWindowSummary)
+        assertEquals("Nov19 Physics", rolled.todayPhysicsBreakdown)
+        assertEquals(390, rolled.todayWindowEndMinute)
+        assertNull("Yesterday's tomorrow must clear until Nov 20 publishes", rolled.lastSyncedTomorrowDate)
+        assertNull(rolled.tomorrowWindowSummary)
+        assertNull(rolled.tomorrowPhysicsBreakdown)
+
+        // If neither yesterday's tomorrow nor DB has Nov 19, Nov 18 must be cleared instead of sticking
+        val staleOnlyNov18 = yesterdayState.copy(lastSyncedTomorrowDate = "2026-11-18")
+        val cleared = AutoScheduleDaemon.reconcileStateForDay(
+            state = staleOnlyNov18,
+            todayStr = "2026-11-19",
+            tomorrowStr = "2026-11-20"
+        )
+        assertNull(cleared.lastSyncedTodayDate)
+        assertNull(cleared.todayWindowSummary)
+        assertNull(cleared.lastSyncedTomorrowDate)
+    }
+
+    @Test
+    fun `AutoScheduleDaemon morning early return before 12h rolls over Nov 18 state to Nov 19`() = runBlocking {
+        val nov19 = LocalDate.of(2026, 11, 19)
+        val nov19Str = nov19.toString()
+
+        val telemetryStore = InMemoryTelemetryStore()
+        telemetryStore.recordEnforcedSchedule(
+            EnforcedScheduleRecord(
+                targetDate = nov19Str,
+                dayOfWeekCode = "Th",
+                hcSignature = "90:comfort2;390:eco",
+                startMinute = 90,
+                endMinute = 390,
+                durationMinutes = 300,
+                targetTempC = 21.0,
+                summaryText = "01:30 – 06:30  (5.0 h)",
+                physicsBreakdown = "Nov19 Physics",
+                enforcedAtIso = "2026-11-18T13:05:00+01:00"
+            )
+        )
+        val stateStore = object : ScheduleStateStore {
+            var state = ScheduleSyncState(
+                lastSyncedTodayDate = "2026-11-18",
+                todayWindowSummary = "03:00 – 08:00  (5.0 h)",
+                lastSyncedTomorrowDate = nov19Str,
+                tomorrowWindowSummary = "01:30 – 06:30  (5.0 h)",
+                tomorrowPhysicsBreakdown = "Nov19 Physics",
+                tomorrowWindowEndMinute = 390,
+                appliedScheduleSignatures = mapOf("Th" to "90:comfort2;390:eco")
+            )
+            override suspend fun loadState(): ScheduleSyncState = state
+            override suspend fun saveState(state: ScheduleSyncState) { this.state = state }
+        }
+
+        val (client, putRequests, pointT) = buildMockBoschEnv(
+            initialHcPointsJson = """[{"dayOfWeek":"Th","setpoint":"comfort2","time":90},{"dayOfWeek":"Th","setpoint":"eco","time":390}]"""
+        )
+        val spotClient = object : SpotPriceClient(client) {
+            override suspend fun fetchDayAheadPrices(startDate: LocalDate, endDate: LocalDate, sources: List<SpotPriceSource>) =
+                emptyList<SpotPriceSlot>()
+        }
+        val daemon = AutoScheduleDaemon(
+            spotClient = spotClient,
+            pointTClient = pointT,
+            scheduler = testScheduler(),
+            stateStore = stateStore,
+            telemetryStore = telemetryStore,
+            dryRun = false
+        )
+
+        // At 09:56 CET on Nov 19, background cron hits early return (today in DB, tomorrow Day-Ahead < 12:00)
+        val res = daemon.runHourlyCheckCycle(
+            now = ZonedDateTime.of(2026, 11, 19, 9, 56, 0, 0, SpotPriceClient.BERLIN_ZONE),
+            forcePush = false,
+            interactiveChallengeCheck = false
+        )
+        assertFalse(res.checkedSpotApi)
+        assertTrue(putRequests.isEmpty())
+        val updated = stateStore.loadState()
+        assertEquals(nov19Str, updated.lastSyncedTodayDate)
+        assertEquals("01:30 – 06:30  (5.0 h)", updated.todayWindowSummary)
+        assertEquals("Nov19 Physics", updated.todayPhysicsBreakdown)
+        assertNull(updated.lastSyncedTomorrowDate)
+        assertNull(updated.tomorrowWindowSummary)
+    }
+
+    @Test
+    fun `extractCleanScreedReturnTempC excludes DHW coil spikes and prevents 0-percent modulation collapse`() {
+        val snaps = listOf(
+            HeatPumpTelemetrySnapshot(
+                timestampIso = "2026-11-25T10:45:00Z",
+                epochSeconds = 1_795_603_500L,
+                outdoorTempC = 2.6,
+                supplyTempC = 33.4,
+                returnTempC = 25.4,
+                condenserTempC = 34.7,
+                setpointTempC = 22.0,
+                modulationPct = 81.0,
+                demand = "frost",
+                chStatus = "on"
+            ),
+            HeatPumpTelemetrySnapshot(
+                timestampIso = "2026-11-25T12:08:00Z",
+                epochSeconds = 1_795_608_480L,
+                outdoorTempC = 2.6,
+                supplyTempC = 26.0,
+                returnTempC = 42.2,
+                condenserTempC = 46.3,
+                setpointTempC = 22.0,
+                modulationPct = 48.0,
+                demand = "dhw",
+                chStatus = "on",
+                dhwTempC = 45.1
+            ),
+            // Post-DHW purge frame where demand cleared briefly but hot coil still has ret > sup + 1.5
+            HeatPumpTelemetrySnapshot(
+                timestampIso = "2026-11-25T12:20:00Z",
+                epochSeconds = 1_795_609_200L,
+                outdoorTempC = 2.6,
+                supplyTempC = 26.0,
+                returnTempC = 31.0,
+                condenserTempC = 33.0,
+                setpointTempC = 22.0,
+                modulationPct = 0.0,
+                demand = null,
+                chStatus = "on"
+            )
+        )
+
+        val cleanRet = HeatPumpTelemetrySnapshot.extractCleanScreedReturnTempC(snaps)
+        assertEquals(25.4, cleanRet!!, 1e-3)
+
+        // Even if a contaminated 46.9°C DHW return reaches HolisticScheduleOptimizer directly, it must be rejected
+        val date = LocalDate.of(2026, 11, 26)
+        val slots = buildSpotDay(date, 0, 7)
+        val weather = (0 until 24).map { h ->
+            HourlyWeatherForecast(String.format(java.util.Locale.US, "2026-11-26T%02d:00", h), 1.0)
+        }
+        val opt = HolisticScheduleOptimizer(
+            config = HolisticOptimizationConfig(
+                targetHeatingTempC = 22.0,
+                targetDailyRuntimeHours = 8.0,
+                liveStartingReturnTempC = 46.9,
+                liveOutdoorTempC = 1.0,
+                preference = OptimizationPreference.BALANCED
+            )
+        )
+        val plan = opt.buildSchedule(date, slots, weather)!!
+        assertTrue(
+            "Optimizer must reject 46.9°C DHW return and predict real CH modulation (> 40%, was ${plan.estimatedModulationPct}%)",
+            plan.estimatedModulationPct > 40.0
+        )
+        assertTrue(
+            "Optimizer must predict real CH electricity (> 2.0 kWh, was ${plan.estimatedElectricityKwh})",
+            plan.estimatedElectricityKwh > 2.0
+        )
+    }
+
+    @Test
+    fun `HolisticScheduleOptimizer extends DHW window in freezing weather with cold tank and labels Sunday disinfection`() {
+        val tomorrow = LocalDate.now(SpotPriceClient.BERLIN_ZONE).plusDays(1)
+        val slots = buildSpotDay(tomorrow, 11, 15)
+        val freezingWeather = (0 until 24).map { h ->
+            HourlyWeatherForecast(String.format(java.util.Locale.US, "%sT%02d:00", tomorrow, h), -0.5)
+        }
+        val opt = HolisticScheduleOptimizer(
+            config = HolisticOptimizationConfig(
+                targetHeatingTempC = 22.0,
+                targetDailyRuntimeHours = 8.0,
+                decoupleDhwScheduleEnabled = true,
+                dhwModelingEnabled = true,
+                thermalDisinfectionEnabled = false,
+                liveDhwTankTempC = 37.4,
+                preference = OptimizationPreference.BALANCED
+            )
+        )
+        val plan = opt.buildSchedule(tomorrow, slots, freezingWeather)!!
+        val dhwMin = plan.dhwWindows.sumOf { it.durationMinutes }
+        assertTrue(
+            "Freezing weather (-0.5°C) with cold 37.4°C tank must extend DHW window to 135..165 min (was $dhwMin min)",
+            dhwMin in 135..165
+        )
+
+        // Sunday thermal disinfection must NOT claim '37.4°C satisfied'
+        val sunday = LocalDate.of(2026, 11, 29)
+        val sunSlots = buildSpotDay(sunday, 2, 10)
+        val sunWeather = (0 until 24).map { h ->
+            HourlyWeatherForecast(String.format(java.util.Locale.US, "2026-11-29T%02d:00", h), -0.5)
+        }
+        val sunOpt = HolisticScheduleOptimizer(
+            config = HolisticOptimizationConfig(
+                targetHeatingTempC = 22.0,
+                targetDailyRuntimeHours = 8.0,
+                decoupleDhwScheduleEnabled = true,
+                dhwModelingEnabled = true,
+                thermalDisinfectionEnabled = true,
+                liveDhwTankTempC = 37.4,
+                preference = OptimizationPreference.BALANCED
+            )
+        )
+        val sunPlan = sunOpt.buildSchedule(sunday, sunSlots, sunWeather)!!
+        val breakdown = sunPlan.physicsBreakdown.orEmpty()
+        assertFalse("Sunday breakdown must not claim 37.4°C satisfied", breakdown.contains("37.4°C satisfied"))
+        assertTrue("Sunday breakdown must reference Sunday Thermal Disinfection", breakdown.contains("Sunday Thermal Disinfection"))
+    }
+
+    @Test
+    fun `AdaptivePowerObserver filters by Berlin local date and enforces monotonic lastLearnedPowerDate`() = runBlocking {
+        val store = object : PowerParametersStore {
+            override var estimatedPowerKw: Double = 0.60
+            override var learnedPowerCycleCount: Int = 10
+            override var lastLearnedPowerDate: String? = "2026-11-28"
+            override val parasiticBaselinePowerKw: Double = 0.045
+        }
+        val observer = AdaptivePowerObserver()
+
+        // Attempting to incorporate older date (2026-11-27) after 2026-11-28 must NOT overwrite date or increment cycles
+        observer.observeCycle(
+            date = "2026-11-27",
+            activeHeatingHours = 8.0,
+            recordedEnergyKwh = 5.0,
+            averageModulationPct = 60.0,
+            store = store,
+            applyToStore = true,
+            forceUpdate = false
+        )
+        assertEquals("lastLearnedPowerDate must stay monotonic at 2026-11-28", "2026-11-28", store.lastLearnedPowerDate)
+        assertEquals("Cycle count must not increment for older date", 10, store.learnedPowerCycleCount)
+
+        // Berlin local date check: 2026-11-28T23:30:00Z is 2026-11-29 00:30 CET -> belongs to 2026-11-29, not 2026-11-28
+        val ep0 = java.time.Instant.parse("2026-11-28T23:30:00Z").epochSecond
+        val snaps = (0 until 6).map { i ->
+            val ep = ep0 + i * 900L
+            HeatPumpTelemetrySnapshot(
+                timestampIso = java.time.Instant.ofEpochSecond(ep).toString(),
+                epochSeconds = ep,
+                outdoorTempC = 1.0,
+                supplyTempC = 30.0,
+                returnTempC = 25.0,
+                setpointTempC = 22.0,
+                modulationPct = 60.0,
+                demand = "frost",
+                chStatus = "on"
+            )
+        }
+        val res = observer.performOnlineCalibration(
+            targetDate = LocalDate.of(2026, 11, 29),
+            snapshots = snaps,
+            store = store,
+            applyToStore = true
+        )
+        assertNotNull("Snapshots starting 2026-11-28T23:30Z (00:30 CET) must match Berlin date 2026-11-29", res)
+        assertEquals("2026-11-29", store.lastLearnedPowerDate)
+        assertEquals(11, store.learnedPowerCycleCount)
+    }
+
+    @Test
+    fun `HolisticScheduleOptimizer avoids excessive 22h inter-day off-gap in freezing frost-risk weather`() {
+        val date = LocalDate.of(2026, 11, 28)
+        val zone = SpotPriceClient.BERLIN_ZONE
+        val dayStart = date.atStartOfDay(zone).toInstant().epochSecond
+        val tariff = VattenfallTariffConfig(vatRate = 0.19, regionalSurchargeGrossCtPerKwh = 21.01)
+
+        // Slightly cheaper 06:00-15:00 (22h gap from yesterday's 07:30 end) vs 00:00-09:00 (16.5h gap)
+        val slots = (0 until 24).map { h ->
+            val spotEur = when (h) {
+                in 6..15 -> 120.0
+                in 0..5 -> 135.0
+                else -> 190.0
+            }
+            SpotPriceSlot(
+                startEpochSeconds = dayStart + h * 3600L,
+                endEpochSeconds = dayStart + (h + 1) * 3600L,
+                spotEurPerMwh = spotEur,
+                spotNetCtPerKwh = spotEur / 10.0,
+                totalGrossCtPerKwh = tariff.computeGrossCtPerKwh(spotEur)
+            )
+        }
+        val freezingWeather = (0 until 24).map { h ->
+            HourlyWeatherForecast(String.format(java.util.Locale.US, "2026-11-28T%02d:00", h), 0.5)
+        }
+        val opt = HolisticScheduleOptimizer(
+            config = HolisticOptimizationConfig(
+                targetHeatingTempC = 22.0,
+                targetDailyRuntimeHours = 8.0,
+                previousDayWindowEndMinute = 450, // 07:30 yesterday
+                maxAllowedInterDayOffHours = 16.0,
+                preference = OptimizationPreference.BALANCED
+            )
+        )
+        val plan = opt.buildSchedule(date, slots, freezingWeather)!!
+        val startMin = plan.heatingWindows.first().startMinutes
+        val offGapHours = ((1440 - 450) + startMin) / 60.0
+        assertTrue(
+            "In freezing weather (0.5°C), inter-day gap must stay near <= 18h instead of 22h (was ${offGapHours}h, start=${startMin / 60}:${startMin % 60})",
+            offGapHours <= 18.0
+        )
     }
 }

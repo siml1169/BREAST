@@ -48,11 +48,14 @@ import androidx.lifecycle.lifecycleScope
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import de.breast.api.PointTApiClient
 import de.breast.auth.AndroidPrefsScheduleStateStore
+import de.breast.auth.AndroidPrefsSpotCache
 import de.breast.auth.AndroidPrefsTokenStore
 import de.breast.auth.SingleKeyAuthManager
 import de.breast.auth.UserSettingsStore
 import de.breast.daemon.AutoScheduleDaemon
 import de.breast.daemon.BreastNotificationHelper
+import de.breast.daemon.CurrentScheduleSource
+import de.breast.daemon.ScheduleChallenge
 import de.breast.daemon.SpotScheduleJobService
 import de.breast.optimizer.DailySwitchSchedulePlan
 import de.breast.optimizer.HeatingTemperatureSlider
@@ -151,10 +154,6 @@ class MainActivity : ComponentActivity() {
     private lateinit var inspectScheduleBtn: Button
     private lateinit var weeklyScheduleCard: LinearLayout
     private lateinit var weeklyScheduleText: TextView
-
-    // Double-confirmation state for overwriting manually modified schedule
-    private var overwriteConfirmTaps = 0
-    private var overwriteResetJob: Job? = null
 
     // System Telemetry & Heating Curve UI elements
     private lateinit var telemetryOutdoorBadge: TextView
@@ -1059,9 +1058,6 @@ class MainActivity : ComponentActivity() {
                         val temp = sliderModel.tempForStepIndex(progress)
                         sliderModel = sliderModel.withValue(temp)
                         sliderValueBadge.text = String.format("%.1f °C", sliderModel.snappedTempC)
-                        if (fromUser && overwriteConfirmTaps > 0) {
-                            resetOverwriteConfirmation()
-                        }
                     }
 
                     override fun onStartTrackingTouch(seekBar: SeekBar?) {}
@@ -1392,8 +1388,29 @@ class MainActivity : ComponentActivity() {
 
     private fun refreshUiStatus() {
         lifecycleScope.launch {
+            refreshUiStatusSuspend()
+        }
+    }
+
+    private suspend fun refreshUiStatusSuspend() {
             val tokens = tokenStore.loadTokens()
-            val syncState = stateStore.loadState()
+            val nowBerlin = java.time.ZonedDateTime.now(SpotPriceClient.BERLIN_ZONE)
+            val todayStr = nowBerlin.toLocalDate().toString()
+            val tomorrowStr = nowBerlin.toLocalDate().plusDays(1).toString()
+
+            val rawSyncState = stateStore.loadState()
+            val dbTodayRecord = runCatching { telemetryStore.getLatestEnforcedSchedule(todayStr) }.getOrNull()
+            val dbTomorrowRecord = runCatching { telemetryStore.getLatestEnforcedSchedule(tomorrowStr) }.getOrNull()
+            val syncState = AutoScheduleDaemon.reconcileStateForDay(
+                state = rawSyncState,
+                todayStr = todayStr,
+                tomorrowStr = tomorrowStr,
+                dbTodayRecord = dbTodayRecord,
+                dbTomorrowRecord = dbTomorrowRecord
+            )
+            if (syncState != rawSyncState) {
+                stateStore.saveState(syncState)
+            }
 
             val i18n = BreastI18n.get(settingsStore.appLanguage)
 
@@ -1436,7 +1453,6 @@ class MainActivity : ComponentActivity() {
             val appliedSetpoint = syncState.lastAppliedSliderTempC
             val setpointModified = appliedSetpoint != null && Math.abs(currentSetpoint - appliedSetpoint) >= 0.1
 
-            val nowBerlin = java.time.ZonedDateTime.now(SpotPriceClient.BERLIN_ZONE)
             val isMiddayLocked = SwitchProgramScheduler.isMiddayLocked(nowBerlin.hour)
 
             if (syncState.manualAdjustmentDetected) {
@@ -1450,13 +1466,11 @@ class MainActivity : ComponentActivity() {
                     manualAdjustmentBanner.text = "ℹ Midday lock active (>= 12:00 CET): Today's running schedule is locked (${appliedSetpoint}°C). Target ${currentSetpoint}°C applies to tomorrow. Press 'Sync' to update tomorrow."
                     lastSyncSubText.text = "Today locked (${appliedSetpoint}°C)  •  Tomorrow target: ${currentSetpoint}°C"
                 } else {
-                    manualAdjustmentBanner.text = "ℹ Schedule manually modified (Target: ${currentSetpoint}°C vs applied ${appliedSetpoint}°C). Press 'Sync' again twice to overwrite."
+                    manualAdjustmentBanner.text = "ℹ Target modified (${currentSetpoint}°C vs applied ${appliedSetpoint}°C). Tap 'Sync' to compare & choose schedule."
                     lastSyncSubText.text = "Last schedule sync: $lastSyncFormatted  •  Target modified (${appliedSetpoint}°C -> ${currentSetpoint}°C)"
                 }
             } else {
-                if (overwriteConfirmTaps == 0) {
-                    manualAdjustmentBanner.visibility = View.GONE
-                }
+                manualAdjustmentBanner.visibility = View.GONE
                 lastSyncSubText.text = String.format(i18n.lastSyncPrefix, lastSyncFormatted)
             }
 
@@ -1510,7 +1524,10 @@ class MainActivity : ComponentActivity() {
             }
 
             refreshHeatingCurveAnalysis()
-        }
+            if (::swipeRefreshLayout.isInitialized) {
+                swipeRefreshLayout.requestLayout()
+                swipeRefreshLayout.invalidate()
+            }
     }
 
     private fun showPhysicsAuditDialog(title: String, breakdown: String?) {
@@ -1570,19 +1587,22 @@ class MainActivity : ComponentActivity() {
     private fun performSwipeToRefresh() {
         lifecycleScope.launch {
             try {
-                appendLog("Pull-to-refresh: Updating live telemetry & checking Day-Ahead spot market prices...")
+                appendLog("Pull-to-refresh: Refreshing live telemetry & dashboard UI (read-only, no schedule push)...")
 
-                // 1. Update live telemetry from heat pump
+                // 1. Update live telemetry from heat pump (read-only)
                 val tokens = tokenStore.loadTokens()
-                var latestSnap: HeatPumpTelemetrySnapshot? = null
                 if (tokens != null) {
                     runCatching {
                         val gw = pointTClient.getGateways().firstOrNull()
                             ?: throw IllegalStateException("No registered Bosch/Buderus gateway found on this account")
                         val gwId = gw.deviceId
-                        val snap = pointTClient.getHeatPumpTelemetry(gatewayId = gwId)
+                        val currentSpot = AndroidPrefsSpotCache(this@MainActivity).findSlotForEpoch(System.currentTimeMillis() / 1000L)
+                        val snap = pointTClient.getHeatPumpTelemetry(
+                            gatewayId = gwId,
+                            spotPriceGrossCt = currentSpot?.totalGrossCtPerKwh,
+                            spotPriceNetCt = currentSpot?.spotNetCtPerKwh
+                        )
                         telemetryStore.recordSnapshot(snap)
-                        latestSnap = snap
                         updateTelemetryUi(snap)
                         appendLog("Live telemetry updated: Outdoor=${snap.outdoorTempC ?: "?"}°C, Supply=${snap.supplyTempC ?: "?"}°C, Return=${snap.returnTempC ?: "?"}°C, Mod=${snap.modulationPct?.toInt() ?: 0}%")
                     }.onFailure { err ->
@@ -1592,55 +1612,14 @@ class MainActivity : ComponentActivity() {
                     appendLog("SingleKey ID not connected. Skipping gateway live telemetry.")
                 }
 
-                // 2. Run hourly schedule check & adaptive sync cycle via daemon
-                val recentSnap = latestSnap ?: telemetryStore.getRecentSnapshots(limit = 1).lastOrNull()
-                val cfg = settingsStore.buildScheduleConfig(averageOutdoorTempC = recentSnap?.outdoorTempC)
-                val scheduler = SwitchProgramScheduler(cfg)
-                val holisticConfig = if (settingsStore.holisticOptimizationEnabled) {
-                    settingsStore.buildHolisticOptimizationConfig(
-                        liveStartingReturnTempC = recentSnap?.returnTempC,
-                        liveOutdoorTempC = recentSnap?.outdoorTempC,
-                        liveDhwTankTempC = recentSnap?.dhwTempC
-                    )
-                } else null
+                // 2. Actively reconcile Today/Tomorrow cards from DB & redraw UI without pushing to heat pump
+                refreshUiStatusSuspend()
 
-                val daemon = AutoScheduleDaemon(
-                    spotClient = spotClient,
-                    pointTClient = pointTClient,
-                    scheduler = scheduler,
-                    stateStore = stateStore,
-                    dryRun = tokens == null,
-                    telemetryStore = if (settingsStore.telemetryCollectionEnabled) telemetryStore else null,
-                    spotSources = settingsStore.getOrderedSpotSources(),
-                    weatherClient = weatherClient,
-                    holisticConfig = holisticConfig,
-                    settingsStore = settingsStore
-                )
-
-                val res = withContext(Dispatchers.IO) {
-                    daemon.runHourlyCheckCycle(forcePush = false)
-                }
-                for (l in res.logs) {
-                    appendLog(l)
-                }
-
-                if (res.pushedToHeatPump && res.syncedDates.isNotEmpty()) {
-                    Toast.makeText(
-                        this@MainActivity,
-                        "Schedule applied for ${res.syncedDates.joinToString(", ")} & telemetry updated.",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                } else {
-                    val statusMsg = if (res.tomorrowPricesAvailable) {
-                        "Tomorrow's Day-Ahead schedule up-to-date. Live telemetry logged."
-                    } else {
-                        "Tomorrow's Day-Ahead prices not yet published (expected 12:00-15:00 CET). Live telemetry logged."
-                    }
-                    Toast.makeText(this@MainActivity, statusMsg, Toast.LENGTH_SHORT).show()
-                }
-
-                refreshHeatingCurveAnalysis()
-                refreshUiStatus()
+                Toast.makeText(
+                    this@MainActivity,
+                    "Dashboard & live telemetry refreshed (no schedule pushed).",
+                    Toast.LENGTH_SHORT
+                ).show()
             } catch (e: Exception) {
                 appendLog("Refresh error: ${e.message}")
                 Toast.makeText(this@MainActivity, "Refresh error: ${e.message}", Toast.LENGTH_LONG).show()
@@ -1663,7 +1642,12 @@ class MainActivity : ComponentActivity() {
                 val gw = pointTClient.getGateways().firstOrNull()
                     ?: throw IllegalStateException("No registered Bosch/Buderus gateway found on this account")
                 val gwId = gw.deviceId
-                val snap = pointTClient.getHeatPumpTelemetry(gatewayId = gwId)
+                val currentSpot = AndroidPrefsSpotCache(this@MainActivity).findSlotForEpoch(System.currentTimeMillis() / 1000L)
+                val snap = pointTClient.getHeatPumpTelemetry(
+                    gatewayId = gwId,
+                    spotPriceGrossCt = currentSpot?.totalGrossCtPerKwh,
+                    spotPriceNetCt = currentSpot?.spotNetCtPerKwh
+                )
                 telemetryStore.recordSnapshot(snap)
                 updateTelemetryUi(snap)
                 refreshHeatingCurveAnalysis()
@@ -1913,107 +1897,39 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleSyncButtonClick() {
-        lifecycleScope.launch {
-            saveInputsToSettings()
-            val state = stateStore.loadState()
-            val currentSetpoint = sliderModel.snappedTempC
-            val appliedSetpoint = state.lastAppliedSliderTempC
-            val hasAppliedSchedule = (state.lastSyncedTodayDate != null || state.lastSyncedTomorrowDate != null) && appliedSetpoint != null
-            val setpointModified = appliedSetpoint != null && Math.abs(currentSetpoint - appliedSetpoint) >= 0.1
-            val isManuallyModified = setpointModified || state.manualAdjustmentDetected
-            val i18n = BreastI18n.get(settingsStore.appLanguage)
-
-            if (hasAppliedSchedule && isManuallyModified) {
-                when (overwriteConfirmTaps) {
-                    0 -> {
-                        overwriteConfirmTaps = 1
-                        val hintMsg = i18n.overwriteHintTwice
-                        manualAdjustmentBanner.visibility = View.VISIBLE
-                        manualAdjustmentBanner.text = "⚠ $hintMsg\n(Applied schedule setpoint was ${appliedSetpoint}°C, current is ${currentSetpoint}°C)"
-                        syncNowBtn.text = i18n.overwriteBtnTwice
-                        syncNowBtn.setTextColor(Color.parseColor(palette.accentAmber))
-                        syncNowBtn.background = roundedBg(palette.accentAmberBg, palette.accentAmberStroke, cornerDp = 8)
-                        Toast.makeText(this@MainActivity, hintMsg, Toast.LENGTH_LONG).show()
-
-                        overwriteResetJob?.cancel()
-                        overwriteResetJob = lifecycleScope.launch {
-                            delay(10_000L)
-                            resetOverwriteConfirmation()
-                        }
-                    }
-                    1 -> {
-                        overwriteConfirmTaps = 2
-                        val hintMsg = i18n.overwriteHintOnce
-                        manualAdjustmentBanner.visibility = View.VISIBLE
-                        manualAdjustmentBanner.text = "⚠ $hintMsg"
-                        syncNowBtn.text = i18n.overwriteBtnOnce
-                        Toast.makeText(this@MainActivity, hintMsg, Toast.LENGTH_SHORT).show()
-
-                        overwriteResetJob?.cancel()
-                        overwriteResetJob = lifecycleScope.launch {
-                            delay(10_000L)
-                            resetOverwriteConfirmation()
-                        }
-                    }
-                    else -> {
-                        // User pressed again twice: overwrite confirmed!
-                        resetOverwriteConfirmation()
-                        manualAdjustmentBanner.visibility = View.GONE
-                        Toast.makeText(this@MainActivity, String.format(i18n.overwritingToast, currentSetpoint.toString()), Toast.LENGTH_SHORT).show()
-                        runManualScheduleSync(forcePush = true)
-                    }
-                }
-            } else {
-                resetOverwriteConfirmation()
-                runManualScheduleSync(forcePush = true)
-            }
-        }
+        runManualScheduleSync(forcePush = true)
     }
 
     private fun resetOverwriteConfirmation() {
         val i18n = BreastI18n.get(settingsStore.appLanguage)
-        overwriteConfirmTaps = 0
-        overwriteResetJob?.cancel()
-        overwriteResetJob = null
         syncNowBtn.text = i18n.syncScheduleBtn
         syncNowBtn.setTextColor(Color.parseColor(palette.primaryBtnText))
         syncNowBtn.background = roundedBg(palette.primaryBtnBg, palette.primaryBtnStroke, cornerDp = 8)
     }
 
-    private fun runManualScheduleSync(forcePush: Boolean) {
+    private fun runManualScheduleSync(
+        forcePush: Boolean,
+        approvedChallengeDates: Set<String> = emptySet()
+    ) {
         lifecycleScope.launch {
             saveInputsToSettings()
             val hasToken = tokenStore.loadTokens() != null
-            val recentSnap = telemetryStore.getRecentSnapshots(limit = 1).lastOrNull()
+            val recentSnaps = telemetryStore.getRecentSnapshots(limit = 24)
+            val recentSnap = recentSnaps.lastOrNull()
+            val cleanScreedReturnC = HeatPumpTelemetrySnapshot.extractCleanScreedReturnTempC(recentSnaps)
             val outdoorTempC = recentSnap?.outdoorTempC
             val cfg = settingsStore.buildScheduleConfig(averageOutdoorTempC = outdoorTempC)
             val scheduler = SwitchProgramScheduler(cfg)
 
-            val nowBerlin = java.time.ZonedDateTime.now(SpotPriceClient.BERLIN_ZONE)
-            val isMiddayLocked = SwitchProgramScheduler.isMiddayLocked(nowBerlin.hour)
-
-            if (forcePush) {
-                val currentState = stateStore.loadState()
-                stateStore.saveState(
-                    currentState.copy(
-                        lastAppliedSliderTempC = if (isMiddayLocked) currentState.lastAppliedSliderTempC else null,
-                        lastSyncedTodayDate = if (isMiddayLocked) currentState.lastSyncedTodayDate else null,
-                        lastSyncedTomorrowDate = null,
-                        lastAppliedSettingsSignature = null,
-                        manualAdjustmentDetected = false,
-                        manualAdjustmentHint = null
-                    )
-                )
-            }
-
             val holisticConfig = if (settingsStore.holisticOptimizationEnabled) {
                 settingsStore.buildHolisticOptimizationConfig(
-                    liveStartingReturnTempC = recentSnap?.returnTempC,
+                    liveStartingReturnTempC = cleanScreedReturnC,
                     liveOutdoorTempC = recentSnap?.outdoorTempC,
                     liveDhwTankTempC = recentSnap?.dhwTempC
                 )
             } else null
 
+            val spotCache = AndroidPrefsSpotCache(this@MainActivity)
             val daemon = AutoScheduleDaemon(
                 spotClient = spotClient,
                 pointTClient = pointTClient,
@@ -2024,7 +1940,8 @@ class MainActivity : ComponentActivity() {
                 spotSources = settingsStore.getOrderedSpotSources(),
                 weatherClient = weatherClient,
                 holisticConfig = holisticConfig,
-                settingsStore = settingsStore
+                settingsStore = settingsStore,
+                onSpotSlotsFetched = { slots -> spotCache.saveSlots(slots) }
             )
 
             syncNowBtn.isEnabled = false
@@ -2034,19 +1951,37 @@ class MainActivity : ComponentActivity() {
             val prefNote = holisticConfig?.preference?.title?.let { " [$it]" } ?: ""
             appendLog(
                 String.format(
-                    "Fetching Vattenfall / EPEX Spot DE-LU Day-Ahead prices & computing holistic%s schedule...",
-                    prefNote
+                    "Checking Day-Ahead spot prices, DB history & Bosch controller (%s)...",
+                    prefNote.trim().ifEmpty { "Standard" }
                 )
             )
             runCatching {
-                val res = daemon.runHourlyCheckCycle(forcePush = forcePush)
+                val res = daemon.runHourlyCheckCycle(
+                    forcePush = forcePush,
+                    interactiveChallengeCheck = true,
+                    approvedChallengeDates = approvedChallengeDates
+                )
                 logOutputText.text = res.logs.joinToString("\n")
                 refreshUiStatus()
-                Toast.makeText(
-                    this@MainActivity,
-                    if (res.pushedToHeatPump) "Schedule synced to heat pump!" else "Schedule updated!",
-                    Toast.LENGTH_SHORT
-                ).show()
+
+                if (res.pushedToHeatPump && res.syncedDates.isNotEmpty()) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Synced ${res.syncedDates.joinToString(", ")} to heat pump!",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                } else if (res.pendingChallenges.isEmpty()) {
+                    Toast.makeText(this@MainActivity, "Schedule already up-to-date.", Toast.LENGTH_SHORT).show()
+                }
+
+                if (res.pendingChallenges.isNotEmpty()) {
+                    presentScheduleChallenges(
+                        challenges = res.pendingChallenges,
+                        index = 0,
+                        alreadyApproved = approvedChallengeDates,
+                        newlyApproved = emptySet()
+                    )
+                }
             }.onFailure { e ->
                 appendLog("Schedule sync error: ${e.message}")
                 Toast.makeText(this@MainActivity, "Sync error: ${e.message}", Toast.LENGTH_LONG).show()
@@ -2055,6 +1990,235 @@ class MainActivity : ComponentActivity() {
             syncNowBtn.isEnabled = true
             resetOverwriteConfirmation()
         }
+    }
+
+    private fun presentScheduleChallenges(
+        challenges: List<ScheduleChallenge>,
+        index: Int,
+        alreadyApproved: Set<String>,
+        newlyApproved: Set<String>
+    ) {
+        if (index >= challenges.size) {
+            if (newlyApproved.isNotEmpty()) {
+                runManualScheduleSync(
+                    forcePush = true,
+                    approvedChallengeDates = alreadyApproved + newlyApproved
+                )
+            } else {
+                val cStrings = BreastI18n.challengeStringsFor(settingsStore.appLanguage)
+                Toast.makeText(this, cStrings.keptToast, Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+        val challenge = challenges[index]
+        showScheduleComparisonDialog(challenge) { switchToNew ->
+            val nextApproved = if (switchToNew) newlyApproved + challenge.targetDate else newlyApproved
+            presentScheduleChallenges(challenges, index + 1, alreadyApproved, nextApproved)
+        }
+    }
+
+    private fun showScheduleComparisonDialog(
+        challenge: ScheduleChallenge,
+        onDecision: (switchToNew: Boolean) -> Unit
+    ) {
+        val cStrings = BreastI18n.challengeStringsFor(settingsStore.appLanguage)
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor(palette.cardBg))
+            setPadding(dp(18), dp(14), dp(18), dp(8))
+        }
+
+        val warnings = mutableListOf<String>()
+        if (challenge.isHalfRunTimeReached && challenge.totalCurrentMinutes > 0) {
+            warnings.add(
+                String.format(
+                    java.util.Locale.US,
+                    cStrings.halfRunWarningFormat,
+                    challenge.elapsedRuntimeMinutes,
+                    challenge.totalCurrentMinutes
+                )
+            )
+        }
+        if (challenge.isMiddayLocked && challenge.isToday) {
+            warnings.add(cStrings.middayWarning)
+        }
+        val reasonBanner = TextView(this).apply {
+            val bannerText = buildString {
+                if (warnings.isNotEmpty()) {
+                    appendLine(warnings.joinToString("\n"))
+                }
+                append("ℹ ${challenge.changeReason}")
+            }
+            text = bannerText
+            setTextColor(Color.parseColor(palette.accentAmber))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = roundedBg(palette.accentAmberBg, palette.accentAmberStroke, cornerDp = 8)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(12) }
+        }
+        root.addView(reasonBanner)
+
+        fun buildOptionCard(
+            header: String,
+            originLabel: String,
+            windowStr: String,
+            detailsLine: String,
+            bgHex: String,
+            strokeHex: String,
+            accentHex: String
+        ): LinearLayout {
+            return LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                background = roundedBg(bgHex, strokeHex, cornerDp = 10)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(10) }
+
+                addView(TextView(this@MainActivity).apply {
+                    text = "$header  •  $originLabel"
+                    setTextColor(Color.parseColor(accentHex))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                    setTypeface(typeface, Typeface.BOLD)
+                })
+                addView(TextView(this@MainActivity).apply {
+                    text = windowStr
+                    setTextColor(Color.parseColor(palette.textPrimary))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                    setTypeface(typeface, Typeface.BOLD)
+                    setPadding(0, dp(4), 0, dp(4))
+                })
+                addView(TextView(this@MainActivity).apply {
+                    text = detailsLine
+                    setTextColor(Color.parseColor(palette.textSecondary))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    setLineSpacing(dp(2).toFloat(), 1.0f)
+                })
+            }
+        }
+
+        val currentOriginLabel = when (challenge.currentSource) {
+            CurrentScheduleSource.BREAST_DB -> cStrings.originBreastDb
+            CurrentScheduleSource.MANUAL_OVERRIDE -> cStrings.originManualHp
+            CurrentScheduleSource.LEGACY_HP -> cStrings.originLegacyHp
+        }
+        val curWinStr = if (challenge.currentStartMinute != null && challenge.currentEndMinute != null) {
+            val durH = (challenge.currentEndMinute - challenge.currentStartMinute) / 60.0
+            String.format(
+                java.util.Locale.US,
+                "%02d:%02d – %02d:%02d  (%.1f h)",
+                challenge.currentStartMinute / 60, challenge.currentStartMinute % 60,
+                challenge.currentEndMinute / 60, challenge.currentEndMinute % 60,
+                durH
+            )
+        } else {
+            challenge.currentHcSignature.ifBlank { "--" }
+        }
+        val curTempStr = challenge.currentTempC?.let { String.format(java.util.Locale.US, "%.1f °C", it) } ?: "--"
+        val curDetails = buildString {
+            append("Target: $curTempStr")
+            challenge.currentAvgGrossCt?.takeIf { it > 0.0 }?.let {
+                append(String.format(java.util.Locale.US, "  •  Avg %.1f ct/kWh", it))
+            }
+            if (challenge.currentEstCostEuro != null || challenge.currentElectricityKwh != null) {
+                appendLine()
+                challenge.currentEstCostEuro?.let {
+                    append(String.format(java.util.Locale.US, "Est. %.2f €", it))
+                    challenge.currentDailyCostEuro?.takeIf { d -> d > it + 0.02 }?.let { d ->
+                        append(String.format(java.util.Locale.US, " (%.2f € 24h)", d))
+                    }
+                }
+                challenge.currentElectricityKwh?.takeIf { it > 0.0 }?.let {
+                    append(String.format(java.util.Locale.US, "  •  %.1f kWh", it))
+                }
+            }
+            if (challenge.currentOutdoorTempC != null || challenge.currentCop != null) {
+                appendLine()
+                val parts = mutableListOf<String>()
+                challenge.currentOutdoorTempC?.let { parts.add(String.format(java.util.Locale.US, "Ambient %.1f°C", it)) }
+                challenge.currentCop?.let { parts.add(String.format(java.util.Locale.US, "COP %.2f", it)) }
+                append(parts.joinToString("  •  "))
+            }
+            if (challenge.currentSource == CurrentScheduleSource.MANUAL_OVERRIDE) {
+                append("\nSwitch Points: ${challenge.currentHcSignature}")
+            }
+        }
+
+        root.addView(
+            buildOptionCard(
+                header = cStrings.currentHeader,
+                originLabel = currentOriginLabel,
+                windowStr = curWinStr,
+                detailsLine = curDetails,
+                bgHex = palette.accentGreenBg,
+                strokeHex = palette.accentGreenStroke,
+                accentHex = palette.accentGreen
+            )
+        )
+
+        val newPlan = challenge.challengerPlan
+        val newWin = newPlan.sharedWindows.firstOrNull()
+        val newWinStr = if (newWin != null) {
+            val durH = newPlan.plannedOperationMinutes / 60.0
+            String.format(
+                java.util.Locale.US,
+                "%02d:%02d – %02d:%02d  (%.1f h)",
+                newWin.startMinutes / 60, newWin.startMinutes % 60,
+                newWin.endMinutes / 60, newWin.endMinutes % 60,
+                durH
+            )
+        } else "--"
+        val newDetails = buildString {
+            append(String.format(java.util.Locale.US, "Target: %.1f °C", newPlan.targetHeatingTempC))
+            if (newWin != null && newWin.averageGrossCtPerKwh > 0.0) {
+                append(String.format(java.util.Locale.US, "  •  Avg %.1f ct/kWh", newWin.averageGrossCtPerKwh))
+            }
+            appendLine()
+            append(String.format(java.util.Locale.US, "Est. %.2f €", newPlan.estimatedDailyCostEuro))
+            if (newPlan.estimatedDailyTotalCostEuro > newPlan.estimatedDailyCostEuro + 0.02) {
+                append(String.format(java.util.Locale.US, " (%.2f € 24h)", newPlan.estimatedDailyTotalCostEuro))
+            }
+            if (newPlan.estimatedElectricityKwh > 0.0) {
+                append(String.format(java.util.Locale.US, "  •  %.1f kWh", newPlan.estimatedElectricityKwh))
+            }
+            if (newPlan.estimatedAvgOutdoorTempC != null || newPlan.estimatedCop != null) {
+                appendLine()
+                val parts = mutableListOf<String>()
+                newPlan.estimatedAvgOutdoorTempC?.let { parts.add(String.format(java.util.Locale.US, "Ambient %.1f°C", it)) }
+                newPlan.estimatedCop?.let { parts.add(String.format(java.util.Locale.US, "COP %.2f", it)) }
+                append(parts.joinToString("  •  "))
+            }
+        }
+
+        root.addView(
+            buildOptionCard(
+                header = cStrings.newHeader,
+                originLabel = "${newPlan.plannedOperationMinutes} min",
+                windowStr = newWinStr,
+                detailsLine = newDetails,
+                bgHex = palette.accentAmberBg,
+                strokeHex = palette.accentAmberStroke,
+                accentHex = palette.accentAmber
+            )
+        )
+
+        val scroll = ScrollView(this).apply { addView(root) }
+        val modalTitle = String.format(cStrings.modalTitleFormat, challenge.targetDate, challenge.dayOfWeekCode)
+        AlertDialog.Builder(this)
+            .setTitle(modalTitle)
+            .setView(scroll)
+            .setCancelable(false)
+            .setNegativeButton(cStrings.keepCurrentBtn) { _, _ ->
+                onDecision(false)
+            }
+            .setPositiveButton(cStrings.switchNewBtn) { _, _ ->
+                onDecision(true)
+            }
+            .show()
     }
 
     private suspend fun runDiagnosticProbe() {

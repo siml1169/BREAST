@@ -106,7 +106,7 @@ flowchart TD
   * **Card 2 (Target Comfort & Runtime)**:
     * `SeekBar` for Target Comfort Temperature (`15.0°C .. 30.0°C`, step `0.5°C`).
     * `SeekBar` for Target Daily Runtime (`0.5 h .. 16.0 h`, step `0.5 h`).
-  * **Card 3 (Schedule Visualizer)**: Live Today & Tomorrow schedule cards displaying active heating windows, average spot price, estimated daily cost in EUR, and translated switch points. Features a 3-tap override protection barrier if external thermostat tweaks are detected.
+  * **Card 3 (Schedule Visualizer)**: Live Today & Tomorrow schedule cards displaying active heating windows, average spot price, estimated daily cost in EUR, and translated switch points. Reconciles day rollover automatically via `AutoScheduleDaemon.reconcileStateForDay()` against SQLite `enforced_schedules` and presents a localized **Schedule Comparison Modal** (`ScheduleChallengeStrings`) whenever a foreground challenger differs from the active DB or Bosch heat pump schedule. Pull-to-refresh (`performSwipeToRefresh`) is strictly read-only (live telemetry + UI reconciliation, never pushing schedules).
   * **Card 4 (Operating Budget & Heat Pump Power)**:
     * Hard daily budget cap input field (€/day).
     * Dynamic power model / power draw input field (kW) supporting automatic inverter modulation (`Auto (~0.6kW)`) and manual fixed power override.
@@ -230,8 +230,10 @@ flowchart TD
 ---
 
 ### 2.3 Telemetry & Thermal Analytics Engine (`de.breast.telemetry`)
-* **`HeatPumpTelemetrySnapshot.kt`**: Immutable snapshot capturing outdoor temperature, flow supply, return, condenser temperature, delta $T$, modulation %, demand mode (`ch`, `dhw`, `idle`), and hourly spot electricity price.
-* **`SqliteTelemetryStore.kt`**: Native SQLite time-series database (`breast_telemetry.db`) using `SQLiteOpenHelper`. Indexed on `epoch_seconds` for fast range queries and instant CSV exports.
+* **`HeatPumpTelemetrySnapshot.kt`**: Immutable snapshot capturing outdoor temperature, flow supply, return, condenser temperature, delta $T$, modulation %, demand mode (`ch`, `dhw`, `frost`, `idle`), DHW tank temperature, and hourly spot electricity price. Provides `extractCleanScreedReturnTempC()` to exclude DHW coil and post-DHW purge return spikes (`36–66°C`) from space-heating screed calculations.
+* **`SqliteTelemetryStore.kt`**: Native SQLite database (`breast_telemetry.db`, `DB_VERSION = 3`) using `SQLiteOpenHelper` with two tables: `telemetry_snapshots` (indexed on `epoch_seconds`) and `enforced_schedules` (deduplicated `STATUS_ENFORCED` / `STATUS_SUPERSEDED` ledger of every BREAST-applied schedule).
+* **`AdaptivePowerObserver.kt`**: Learns compressor reference power (`estimatedPowerKw`) strictly from completed yesterday's Bosch `/recordings/heatSources/emon/ch/compressor` energy divided by `Europe/Berlin` local-day active runtime via EMA, protected by a monotonic `lastLearnedPowerDate` guard.
+* **`AndroidPrefsSpotCache`**: Persists fetched EPEX Day-Ahead `SpotPriceSlot` entries in SharedPreferences so 15-minute `ScheduleAlarmReceiver` and foreground telemetry polls attach exact `spot_gross_ct` / `spot_net_ct` without extra network calls.
 * **`HeatingCurveAnalyzer.kt`**:
   * Evaluates operating points against Bosch underfloor specifications and measures thermal decay rate ($``\Delta T_{\text{return}} / \Delta t``$) during off hours.
   * **Target Temperature Consistency Filter**: Filters out telemetry rows where the target temperature was modified or transient, ensuring pure equilibrium heating curve analysis.
@@ -265,11 +267,11 @@ flowchart TD
 ---
 
 ### 2.4 Autonomous Daemon & Background Scheduling (`de.breast.daemon`)
-* **`AutoScheduleDaemon.kt`**: State machine executing hourly price checks. Operates idempotently:
-  * Computes signatures of current settings and applied schedules.
-  * Avoids disturbing today's running schedule in the background once applied.
-  * Automatically stages tomorrow's schedule once EPEX Day-Ahead prices release (12:00–15:00 CET).
-  * Halts automatic overwrites if an external manual adjustment is detected on the heat pump.
+* **`AutoScheduleDaemon.kt`**: State machine executing hourly price checks and interactive foreground challenges:
+  * Reconciles midnight day rollover (`reconcileStateForDay()`) before every early return so Today/Tomorrow state promotes cleanly from `enforced_schedules` / `lastSyncedTomorrowDate`.
+  * Strict background policy (`forcePush = false`): runs once per day on Day-Ahead release (`>= 12:00 CET`) plus missed-day catch-up, skipping already-enforced DB dates and halting if live Bosch HC1 switch points or `operationMode` diverge.
+  * Foreground interactive policy (`interactiveChallengeCheck = true`): auto-enforces fresh dates without prompting, and emits `ScheduleChallenge` objects (`BREAST_DB`, `MANUAL_OVERRIDE`, `LEGACY_HP`) for user confirmation before overwriting active schedules.
+  * Preserves `protectedDays` returned by `SwitchProgramScheduler` so hardware-locked running schedules never drift from dashboard summaries.
 * **`SpotScheduleJobService.kt`**: Android `JobScheduler` implementation for battery-efficient background execution.
 * **`AlarmManager` High-Frequency Ticker**: Uses `AlarmManager.setAndAllowWhileIdle()` to collect telemetry at the user-defined frequency (`1 min .. 60 min`) through Android Doze mode.
 * **`BootCompletedReceiver.kt`**: Restores background jobs and alarms upon device restart or package update.
@@ -321,7 +323,7 @@ flowchart TD
 ### Hydraulic Decoupling via the 120L Buffer
 * During Domestic Hot Water heating, the 3-way valve diverts primary heat pump output away from the heating circuit. The secondary circulation pump draws heat from the 120L buffer into the underfloor heating without interruption.
 * Combined with the thermal mass of the floor screed, the building maintains steady indoor comfort during DHW runs.
-* **Unified Schedule Design:** Scheduling both CH and DHW to run during the cheapest spot hours maximizes electricity savings while keeping switch point transitions clean and minimal.
+* **Decoupled DHW & Cold-Weather Sizing:** Supports decoupled `dhw1` scheduling into warm/cheap daytime troughs plus a dedicated Sunday `11:30–13:30` thermal disinfection blackout window. In freezing weather (`< 4°C`) or with cold live tank temperatures, `computeRequiredDhwSlots()` extends DHW duration up to `165 min` (`2.75h`) so Bosch's `low` mode finishes recharging before `off`, while frost-aware inter-day off-gap penalties prevent `21–22h` setback gaps that trigger unscheduled `demand = frost` heating.
 
 ### Post-DHW Cycle Hydraulic Transition & Sensor Flush Dynamics
 * **Apparent Circuit Cooldown:** During a DHW cycle, the primary heat exchanger operates at high temperature ($50^\circ\text{C}-58^\circ\text{C}$) while the floor heating circuit extracts heat into the screed, allowing floor return water to cool toward room temperature ($22^\circ\text{C}-25^\circ\text{C}$). When DHW completes, the motorized 3-way diverter valve pivots back to space heating. The primary pump flushes this cool floor return water past the indoor unit sensors (`T_supply`, `T_return`), causing observed temperatures to drop rapidly from $55^\circ\text{C}$ to $23^\circ\text{C}$ within seconds. This represents hydraulic sensor flushing, not an actual loss of stored domestic hot water heat.

@@ -2,9 +2,9 @@
 
 *Bosch Reverse Engineered API Smart Tool for Heatpump (in short: BREAST Heatpump)*
 
-**Current Version:** `1.0.0-rc3` (Daily Driver Usable)<br>
-**Last Updated:** October 29, 2026<br>
-**Build Status:** [![Build Status](https://img.shields.io/badge/Build-Passing%20(76%2F76%20tests)-brightgreen.svg)]()
+**Current Version:** `1.1.0` (Daily Driver Usable)<br>
+**Last Updated:** November 29, 2026<br>
+**Build Status:** [![Build Status](https://img.shields.io/badge/Build-Passing%20(110%2F110%20tests)-brightgreen.svg)]()
 
 ---
 
@@ -34,10 +34,13 @@
 | | Heating Temperature Slider | ✅ Complete | `15.0°C .. 30.0°C` (step `0.5°C`), adjusts `comfort2` |
 | | Operation Duration Slider | ✅ Complete | `0.5 h .. 16.0 h` (step `0.5 h`) runtime selection |
 | | Midnight Boundary Handling | ✅ Complete | Prevents state leakage when operating up to 24:00 |
-| **Hardware Protection** | Thermostat Override Detection | ✅ Complete | Detects external setpoint / switch point modifications |
-| | 3-Tap Overwrite Barrier | ✅ Complete | Prevents inadvertent auto-overwrites of manual heat pump changes |
-| **Telemetry & Physics** | Telemetry Data Snapshot Model | ✅ Complete | Outdoor, Supply, Return, Condenser, Mod %, Demand |
-| | SQLite Time-Series Persistence | ✅ Complete | Indexed `breast_telemetry.db` via `SQLiteOpenHelper` |
+| **Hardware Protection** | Thermostat Override Detection | ✅ Complete | Detects external setpoint / switch point / `operationMode` modifications |
+| | Enforced Schedule DB Ledger & Challenger Modal | ✅ Complete | SQLite `enforced_schedules` (DB v3) + interactive **Keep Current** vs **Switch to New** comparison modal (`BREAST_DB`, `MANUAL_OVERRIDE`, `LEGACY_HP`) |
+| | Strictly Read-Only Pull-to-Refresh | ✅ Complete | Drag-and-release fetches live telemetry, reconciles Today/Tomorrow cards from DB, and redraws UI without pushing schedules |
+| **Telemetry & Physics** | Telemetry Data Snapshot Model | ✅ Complete | Outdoor, Supply, Return, Condenser, Mod %, Demand (`ch`/`dhw`/`frost`), DHW temp & cached spot prices |
+| | Screed Return Sanitization & Cold-Weather DHW | ✅ Complete | Excludes DHW coil return temps (`36–66°C`) from screed model; extends freezing-weather DHW window up to `165 min` (`2.75h`) |
+| | SQLite Time-Series & Schedule Persistence | ✅ Complete | Indexed `breast_telemetry.db` (`DB_VERSION = 3`: `telemetry_snapshots` + `enforced_schedules`) |
+| | Adaptive Power Observer (`AdaptivePowerObserver`) | ✅ Complete | Monotonic completed-yesterday calibration against Bosch eMon (`Europe/Berlin` local-day alignment) |
 | | **25k Telemetry Window & Historical Anchor** | ✅ Complete | Fixed 25,000-point query horizon; retains running cumulative average of the last 25k points to incorporate multi-seasonal learning into new points without heap expansion |
 | | **HPC410 Non-Linear Heating Curve** | ✅ Complete | Accurately renders manufacturer exponential supply curve |
 | | **Closed-Loop Control Digital Twin** | ✅ Complete | `ControlUnitSimulator.kt`: screed ODE, return hysteresis (-1.2K/+0.5K), and standby |
@@ -62,7 +65,7 @@
 | | **Button Bottom Margins & Shadow Clipping Elimination** | ✅ Complete | `elevation = 0f` and `stateListAnimator = null` on flat styled buttons with 22dp card bottom padding and 6dp bottom margins to eliminate jagged shadow artifacts on rounded cards |
 | | **Compact Overflow-Safe Telemetry Controls** | ✅ Complete | Compact `Refresh Telemetry` button avoiding tile boundary cutoffs |
 | | **Clean Top Navigation & Centered Badges** | ✅ Complete | Single canonical `⚙ Settings` button; `HorizontalScrollView` with centered single-line empirical badges |
-| | Pull-to-Refresh Gesture | ✅ Complete | Drag top to refresh live telemetry & sync schedule |
+| | Pull-to-Refresh Gesture | ✅ Complete | Drag top to refresh live telemetry, reconcile day rollover, and redraw dashboard (read-only, never pushes schedules) |
 | | **Fullscreen Interactive Visualizer** | ✅ Complete | Landscape canvas with HPC 410 reference curves & live crosshair |
 | | Persistent Overlay State | ✅ Complete | Selected graph overlays persist between fullscreen and main screen |
 | | Real-Time Input Persistence | ✅ Complete | Budget, power draw, and tariff compositor inputs commit instantly on edit |
@@ -171,6 +174,20 @@
   * **Hardware-Backed AES-256-GCM Token Encryption (`KeystoreSecretStore.kt`):** Encrypted SingleKey ID OAuth tokens, refresh tokens, and PKCE verifiers using the Android Keystore. Includes transparent automatic migration of legacy plaintext tokens with zero user re-login required.
   * **Backup Data Extraction Rules (`res/xml/`):** Configured Android 12+ `data-extraction-rules` and legacy `backup-rules` to explicitly exclude sensitive authentication tokens from cloud backups and ADB data extraction.
 * All 76 unit tests passing and verified.
+
+### Milestone 8: Enforced Schedule Ledger, Interactive Challenger Modal & Cold-Snap Hardening (✅ COMPLETE)
+* **SQLite Enforced Schedule Ledger (`DB_VERSION = 3`):** Added `enforced_schedules` (`EnforcedScheduleRecord`) in `SqliteTelemetryStore.kt` with deduplicated `STATUS_ENFORCED` / `STATUS_SUPERSEDED` tracking so every realized schedule is durably audited.
+* **Strict Background vs. Interactive Foreground Sync:**
+  * Background (`SpotScheduleJobService`) strictly runs **once per day on Day-Ahead publish (`>= 12:00 CET`) + missed-day catch-up**, never overriding already-realized DB dates or manually adjusted heat pump settings.
+  * Foreground Sync (`interactiveChallengeCheck = true`) auto-enforces fresh dates and launches a localized **Schedule Comparison Modal** (`ScheduleChallengeStrings` across EN/DE/ZH, split out of `AppStrings` to stay below the JVM 255-parameter descriptor cap) whenever a challenger differs from DB or live Bosch HP switch points.
+* **Midnight Day-Rollover & Read-Only Pull-to-Refresh:** Added `AutoScheduleDaemon.reconcileStateForDay()` called both before every daemon early return and in `MainActivity.refreshUiStatusSuspend()` so dashboard cards roll cleanly after midnight; converted `performSwipeToRefresh()` to be strictly read-only.
+* **Sub-Zero Cold-Snap Hardening (Nov 15–29 Production Audit):**
+  * Added `HeatPumpTelemetrySnapshot.extractCleanScreedReturnTempC()` + defensive optimizer bounds (`14.0..33.5°C`) so DHW coil return temps (`36–66°C`) never collapse predicted modulation to `0%`.
+  * Extended `computeRequiredDhwSlots()` to propagate cold live tank temperatures into tomorrow's Day-Ahead plan and allow up to `165 min` (`2.75h`) in freezing weather (`< 4°C`), plus fixed Sunday disinfection audit labeling.
+  * Fixed `AdaptivePowerObserver` to calibrate strictly on completed `today.minusDays(1)` using `Europe/Berlin` local dates and a monotonic `lastLearnedPowerDate` guard.
+  * Strengthened freezing-weather (`<= 4°C`) inter-day off-gap penalties to curb `21–22h` gaps and unscheduled `demand = frost` setback heating.
+  * Added `AndroidPrefsSpotCache` so all 15-minute `ScheduleAlarmReceiver` and foreground telemetry snapshots persist `spot_gross_ct` / `spot_net_ct`.
+* All 110 unit tests passing (`106` in `BreastCoreTest`, `4` in `HeatingCurveAnalyzerTest`) and deployed live on physical hardware (`Pixel 10 Pro`).
 
 ---
 

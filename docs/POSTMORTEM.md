@@ -1,215 +1,135 @@
 # BREAST Heatpump Engineering Postmortem & Technical Discoveries
 
-This document captures the reverse-engineering breakthroughs, root cause investigations, technical dead-ends, and architectural decisions made during the development of **BREAST Heatpump** (*Bosch Reverse Engineered API Smart Tool for Heatpump*).
+This document is the deduplicated engineering record of reverse-engineering breakthroughs, production incident root-cause analyses, technical dead-ends, and architectural resolutions for **BREAST Heatpump** (*Bosch Reverse Engineered API Smart Tool for Heatpump*). Entries are organized by subsystem so overlapping historical investigations are consolidated rather than repeated.
 
 ---
 
-## 1. Bosch SingleKey ID OAuth2 + PKCE Integration
+## Part I — Bosch Hardware, Auth & PointT Cloud Protocol
 
-### The Challenge
-Bosch's SingleKey ID authorization server (`https://singlekey-id.com/auth/connect/authorize`) does not support standard `localhost` or custom HTTP redirect URIs for third-party client IDs. The official PointT client ID (`762162C0-FA2D-4540-AE66-6489F189FADC`) enforces an internal Android custom scheme redirect:
-`com.bosch.tt.dashtt.pointt://app/login?code=...`
+### 1.1 Bosch SingleKey ID OAuth2 + PKCE Integration
+* **Problem:** Bosch's SingleKey ID authorization server (`https://singlekey-id.com/auth/connect/authorize`) rejects `localhost` or custom HTTP redirects for the official PointT client ID (`762162C0-FA2D-4540-AE66-6489F189FADC`), enforcing the Android custom scheme `com.bosch.tt.dashtt.pointt://app/login?code=...`.
+* **Resolution:** Implemented an in-app `WebViewClient` interceptor in [`MainActivity.kt`](../app/src/main/java/de/breast/ui/MainActivity.kt) that captures the redirect `code`, exchanges it via RFC 7636 **PKCE (`S256`)** in [`SingleKeyAuthManager.kt`](../app/src/main/java/de/breast/auth/SingleKeyAuthManager.kt), encrypts tokens in Android Keystore (`KeystoreSecretStore.kt`), and refreshes expired access tokens transparently via `refresh_token`.
 
-### The Solution
-Instead of requiring an external web browser or custom server relay, we implemented an in-app `WebViewClient` interceptor in [`MainActivity.kt`](../app/src/main/java/de/breast/ui/MainActivity.kt):
-1. Loads the SingleKey ID login form inside a native floating dialog.
-2. Intercepts `shouldOverrideUrlLoading` when the URL prefix matches `com.bosch.tt.dashtt.pointt://app/login`.
-3. Extracts the authorization `code` and dismisses the web view dialog.
-4. Performs the RFC 7636 **PKCE (`S256`)** code verifier exchange via [`SingleKeyAuthManager.kt`](../app/src/main/java/de/breast/auth/SingleKeyAuthManager.kt) directly to `https://singlekey-id.com/auth/connect/token`.
-5. Automatically refreshes access tokens using the offline `refresh_token` before every API session.
+### 1.2 PointT SwitchProgram Payload Format (`HTTP 400 / 422`)
+* **Problem:** Writing switch programs to `/heatingCircuits/hc1/switchPrograms/{A|B}` initially failed with `HTTP 400` / `HTTP 422`.
+* **Root Cause:** Legacy KM200 gateways expect a wrapped `{ "switchPoints": [...] }` object, whereas modern **K30 / PointT** gateways (verified via decompiled `com.bosch.tt.dashtt` `@JvmInline value class PutSwitchPoints`) require a **top-level JSON array** `[ {"dayOfWeek": "Mo", "setpoint": "comfort2", "time": 180} ]` and return `HTTP 204 No Content`.
+* **Resolution:** [`PointTApiClient.putSwitchProgramDetailed()`](../app/src/main/java/de/breast/api/PointTApiClient.kt) sends the top-level JSON array first and falls back to the wrapped object format if rejected.
 
----
-
-## 2. PointT API SwitchProgram Serialization Bug
-
-### The Challenge
-Initial attempts to write switch programs to `/heatingCircuits/hc1/switchPrograms/B` resulted in `HTTP 400 Bad Request` or `HTTP 422 Unprocessable Entity` errors, despite valid authentication tokens.
-
-### Root Cause Analysis
-Different generations of Bosch gateways (KM200 vs K30 Connect-Key) use conflicting JSON payload structures:
-* **Legacy KM200 Format:** Wrapped object with a `switchPoints` key:
-  ```json
-  { "switchPoints": [ {"dayOfWeek": "Mo", "setpoint": "comfort2", "time": 180} ] }
-  ```
-* **Modern PointT / K30 Format:** By decompiling the official `com.bosch.tt.dashtt` Android APK and inspecting the Kotlin `@JvmInline value class PutSwitchPoints`, we discovered that the K30 expects a **naked, top-level JSON array**:
-  ```json
-  [ {"dayOfWeek": "Mo", "setpoint": "comfort2", "time": 180} ]
-  ```
-  Successful submission returns `HTTP 204 No Content`.
-
-### The Solution
-Implemented automatic fallback in [`PointTApiClient.putSwitchProgramDetailed()`](../app/src/main/java/de/breast/api/PointTApiClient.kt): the client transmits the top-level array format first, falling back to the wrapped object format if the gateway rejects it.
+### 1.3 Hardware Profile, K30 RF Cloud-Only API & `/recordings/` Energy Unlock
+* **Hardware Identified (`/system/info`):** Bosch Compress 7400i AW (`CS7400iAW 9 OR-S`) single-phase 230V inverter heat pump (8A single-phase compressor rating $\approx 1.84\text{ kW}$ @ $100\%$ modulation; AWM 9 indoor unit with 9.0 kW staged `eheater` and 120L `Trennspeicher` buffer), controlled by `HPC410` (FW `73.03`) + `CUHP` (FW `01.20`) via **Connect-Key K30 RF** (FW `15.00.01`).
+* **Local API Dead-End:** Unlike the dual-button **K40 RF** (which exposes a local LAN HTTP API), the single-button **K30 RF** has no local web server and communicates exclusively through the PointT Cloud.
+* **Cloud Telemetry & Energy Recordings Discovery:**
+  * Real-time operational state is read from `/heatSources/actualModulation` and `/heatSources/actualHeatDemand` (`["ch"]`, `["dhw"]`, `["frost"]`, or `[]`).
+  * Direct `GET` requests to `/recordings/heatSources/emon/*` return `HTTP 403 Forbidden` unless an explicit query parameter `?interval=YYYY-MM-DD` (daily) or `?interval=YYYY-MM` (monthly) is supplied. Providing `?interval=` unlocks unredacted `kWh` history for `emon/ch/compressor`, `emon/dhw/eheater`, `emon/total/compressor`, and `emon/total/outputProduced` (confirming peak-winter seasonal COP $4.09$ in January 2026).
 
 ---
 
-## 3. The "Local API vs Cloud API" Reality on K30 RF
+## Part II — Hydraulic Coupling, DHW Dynamics & Cold-Snap Incidents
 
-### The Challenge
-Community Home Assistant integrations (`serbanb11/bosch-homecom-hass`) describe a "Local Network API" capable of polling instantaneous electrical power draw in Watts ($W$) directly over the local LAN.
+### 2.1 Evolution from Unified Scheduling to Decoupled CH / DHW & Sunday Disinfection
+* **Initial Design:** Early versions kept CH (`hc1`) and DHW (`dhw1`) on a unified switch window, relying on the 120L buffer tank to bridge 45-minute *Warmwasservorrang* (3-way diverter valve) cycles.
+* **Why It Evolved:** Running DHW inside a cold overnight CH trough lowered DHW COP and conflicted with Bosch's Sunday 12:00 thermal disinfection (`eheater` + 0% compressor). BREAST moved to **decoupled DHW scheduling** (placing DHW in warmer/cheaper daytime troughs) with a dedicated Sunday `11:30–13:30` disinfection blackout window so CH does not collide with the 3-way valve.
 
-### The Discovery
-Probing the local network IP (`192.168.178.110`) and investigating hardware documentation revealed a fundamental hardware split:
-* **Bosch K 40 RF Gateway:** Features dual buttons (**WLAN** + **Wireless**), a blue status LED, and runs a local read-only HTTP server (firmware $\ge 15.00.01$) enabled by pressing both buttons simultaneously for 1 second.
-* **Bosch K 30 RF Gateway (Our Device):** Has a **single button**, lacks the local web server entirely, and was excluded from Bosch's local API firmware. Any local token request fails with `"gateway not reachable"`.
+### 2.2 DHW Coil Return Temp Contaminating `liveStartingReturnTempC` (Nov 2026 Cold-Snap Incident)
+* **Symptom:** Across a 14-day production run (Nov 15–29, 2026), **4 schedules** (Nov 20, Nov 22, Nov 23, Nov 26) predicted **`0.0%` modulation and `0.28–0.45 kWh`** (pure 45W standby) despite freezing `1–4°C` ambient forecasts, blinding the optimizer to price and COP differences across candidate windows.
+* **Root Cause:** Every affected schedule was computed around `13:06–14:06 CET` while Bosch was actively running DHW (`demand = dhw`). During DHW, the heat-exchanger return sensor measures the **DHW coil loop (`36.7–56.8°C`)**, not the floor screed (`23–26°C`). Passing raw `latestSnap?.returnTempC` into `HolisticOptimizationConfig.liveStartingReturnTempC` caused `ControlUnitSimulator` to treat the floor slab as `42–57°C` (far above the `27–31°C` target) and predict zero heating demand.
+* **Resolution:**
+  1. Added [`HeatPumpTelemetrySnapshot.extractCleanScreedReturnTempC()`](../app/src/main/java/de/breast/telemetry/HeatPumpTelemetrySnapshot.kt), scanning recent history while skipping `isDhwActive`, `isThermalDisinfectionActive`, `isDefrostActive`, out-of-range returns (`!in 14.0..33.5°C`), and post-DHW hot-coil purge frames (`returnTempC > supplyTempC + 1.5°C`).
+  2. Added a defensive `14.0..33.5°C` guard directly inside [`HolisticScheduleOptimizer.kt`](../app/src/main/java/de/breast/optimizer/HolisticScheduleOptimizer.kt) so contaminated return readings can never enter `projectedMidnightReturn`.
 
-### The Cloud API Solution
-Because the K30 communicates exclusively with the PointT Cloud, we probed all cloud endpoints and identified real-time equivalents:
-1. **`/heatSources/actualModulation`**: Returns live compressor modulation level (`38.0%`).
-2. **`/heatSources/actualHeatDemand`**: Returns live demand state (`["dhw"]`, `["ch"]`, or `[]`).
-3. Multiplying modulation percentage by the rated compressor power ($2.0\text{ kW} \times 0.38 = 0.76\text{ kW}$) accurately models instantaneous electrical power draw.
-
----
-
-## 4. Unlocking Energy Recordings (`/recordings/`)
-
-### The Challenge
-Direct `GET` requests to `/recordings/heatSources/emon/total/compressor` returned `HTTP 403 Forbidden`.
-
-### The Discovery
-Bosch's PointT cloud recording resources are of type `yRecording`. The server rejects requests without an explicit time interval query parameter. By querying with:
-`?interval=YYYY-MM-DD`
-the cloud server returned complete, unredacted 24-hour hourly history in **`kWh`**:
-* `/recordings/heatSources/emon/total/compressor?interval=YYYY-MM-DD`: Hourly electrical energy consumed by the compressor.
-* `/recordings/heatSources/emon/total/eheater?interval=YYYY-MM-DD`: Hourly electrical energy consumed by the auxiliary electric heater.
-* `/recordings/heatSources/emon/total/outputProduced?interval=YYYY-MM-DD`: Hourly thermal heat delivered to the home.
-
-Querying with `?interval=YYYY-MM` unlocked monthly day-by-day energy records, proving our heat pump achieved a seasonal COP of **$4.09$** in peak winter (January 2026: 2,044 kWh heat produced from 458 kWh compressor + 42 kWh heater).
+### 2.3 Freezing-Weather `105-min` `low` DHW Cutoff & Misleading Sunday Status (Nov 2026 Incident)
+* **Symptom:** On Nov 25 (`12:00–13:45`), Nov 26 (`04:00–05:45`), and Nov 28 (`12:30–14:15`), Bosch ran `demand = dhw` for the entire `105-min` (`1.75h`) window in `low` mode, yet the condenser only climbed slowly (`31 -> 41–46°C`) and top tank temperature stayed flat or dropped (`45.4 -> 45.0°C`, `40.6 -> 40.7°C`, `37.4 -> 36.8°C`) before the `off` switch point terminated charging. By Nov 29 morning the tank cooled to **`34.0°C`**. Meanwhile, Nov 29's physics breakdown logged `"Storage temperature 37.4°C satisfied"`.
+* **Root Cause:**
+  1. `computeRequiredDhwSlots()` in [`HolisticScheduleOptimizer.kt`](../app/src/main/java/de/breast/optimizer/HolisticScheduleOptimizer.kt) ignored `liveDhwTankTempC` whenever `date != todayDate` (which is **every** Day-Ahead tomorrow schedule), hardcoding `41.5°C` and capping duration at `90–135 min` (`105 min` actual) without accounting for slower condenser lift in freezing ambient temperatures (`< 4°C`).
+  2. The breakdown `else` branch printed `"Storage temperature %.1f°C satisfied"` whenever compressor DHW modeling was skipped — including Sundays when thermal disinfection handled DHW.
+* **Resolution:**
+  1. Propagated live cold tank temperatures forward into tomorrow's Day-Ahead `projectedStartTempC`.
+  2. Scaled effective DHW lift rate and coil warm-up lag when `avgOutdoorTempC < 4.0°C`, raising the cold-weather/cold-tank DHW cap to **`165 min` (`2.75h`)**.
+  3. Updated Sunday audit breakdown text to explicitly state `"Handled by Sunday Thermal Disinfection (live tank ...)"`.
 
 ---
 
-## 5. System Identification: HPC 410, CUHP, and CS7400iAW 9 OR-S
+## Part III — Scheduling State Machine, Protection & Rollover Incidents
 
-### The Discovery
-Querying `/system/info` returned:
-* `HPC410` (Bedieneinheit, Article `8737712760`, Firmware `73.03`).
-* `CUHP` (Control Unit Heat Pump, Firmware `01.20`).
-* `K30RF` (Connect-Key Gateway, Firmware `15.00.01`).
+### 3.1 Midnight Boundary Handling (`24:00` Single SwitchPoint Leakage)
+* **Problem:** Ending a cheap block at `24:00` with a forced `23:45` OFF point wasted 15 minutes of cheap power, while omitting the OFF point risked inheriting the ON state across midnight into the next day.
+* **Resolution:** [`SwitchProgramScheduler.kt`](../app/src/main/java/de/breast/optimizer/SwitchProgramScheduler.kt) supports windows extending cleanly to `24:00` while explicitly grounding the leading state when the subsequent day's program is written.
 
-Cross-referencing technical service documentation confirmed the installation is a **Bosch Compress 7400i AW (`CS7400iAW 9 OR-S`)**:
-* Single-phase 230V modulating inverter compressor ($P_{el} \approx 0.5 - 2.2\text{ kW}$).
-* AWM 9 indoor hydraulic module with an integrated **9.0 kW staged auxiliary electric immersion heater** (`eheater`).
+### 3.2 Hardware-Protected Schedule UI Drift (`07:59` Incident) & Enforced Schedule Ledger
+* **Symptom (Nov 15, 2026):** At `07:59 CET`, `SwitchProgramScheduler` correctly protected today's running `02:15–11:30` window on the heat pump (half-runtime reached), yet `AutoScheduleDaemon` overwrote `ScheduleSyncState.todayWindowSummary` with a recalculated `13:30–23:30` window, making the dashboard lie about what Bosch was actually executing.
+* **Root Cause:** `syncSchedulesToHeatPumpDetailed` did not return `protectedDays`, and `AutoScheduleDaemon` blindly persisted the discarded `todayPlan` into `ScheduleSyncState`. Separately, foreground sync wiped `lastSyncedTodayDate` / `lastSyncedTomorrowDate` and relied on a 3-tap timer barrier instead of comparing against an authoritative persisted ledger.
+* **Resolution:**
+  1. Added SQLite `DB_VERSION = 3` table `enforced_schedules` (`EnforcedScheduleRecord`) in [`SqliteTelemetryStore.kt`](../app/src/main/java/de/breast/telemetry/SqliteTelemetryStore.kt) with deduplication (`STATUS_ENFORCED` / `STATUS_SUPERSEDED`).
+  2. Returned `protectedDays` and `liveTodayWindows` from [`SwitchProgramScheduler.kt`](../app/src/main/java/de/breast/optimizer/SwitchProgramScheduler.kt), filtered protected days out of DB/UI writes, and self-healed drifted `todayWindowSummary` entries from live HP switch points.
+  3. Split background vs. foreground policy in [`AutoScheduleDaemon.kt`](../app/src/main/java/de/breast/daemon/AutoScheduleDaemon.kt) and [`MainActivity.kt`](../app/src/main/java/de/breast/ui/MainActivity.kt): background stays strictly **once-per-day Day-Ahead (`>= 12:00 CET`) + missed-day catch-up**, while foreground Sync raises an interactive **Schedule Comparison Modal** (`BREAST_DB` / `MANUAL_OVERRIDE` / `LEGACY_HP`) whenever a challenger differs from the active schedule.
 
----
+### 3.3 Midnight Day-Rollover Stall & Pull-to-Refresh Side Effects (Nov 19, 2026 Incident)
+* **Symptom:** After midnight on Nov 19 (`09:56 CET`), the **Scheduled Lowest-Price Windows** panel remained stuck displaying yesterday (`2026-11-18`) as "Today", and dragging down to refresh could invoke `AutoScheduleDaemon.runHourlyCheckCycle(forcePush = false)` and push schedules to the heat pump.
+* **Root Cause:** Early returns before `12:00 CET` in `AutoScheduleDaemon.runHourlyCheckCycle` (already-applied DB date, `manualAdjustmentDetected`, or `!shouldPushNow`) exited without promoting `lastSyncedTomorrowDate == todayStr` to Today, and `MainActivity.refreshUiStatus()` rendered `ScheduleSyncState` verbatim without checking the current `Europe/Berlin` date or `enforced_schedules`.
+* **Resolution:**
+  1. Added [`AutoScheduleDaemon.reconcileStateForDay()`](../app/src/main/java/de/breast/daemon/AutoScheduleDaemon.kt) and invoked it at the start of `runHourlyCheckCycle()` (persisting immediately before any early return) and inside `MainActivity.refreshUiStatusSuspend()`.
+  2. Converted `performSwipeToRefresh()` in [`MainActivity.kt`](../app/src/main/java/de/breast/ui/MainActivity.kt) to be **strictly read-only**: fetches live telemetry, reconciles Today/Tomorrow cards from DB, and forces a full UI redraw without ever pushing switch programs.
 
-## 6. Unified vs Decoupled CH / DHW Scheduling
-
-### The Debate
-Because Domestic Hot Water (DHW) requires $50^\circ\text{C}-55^\circ\text{C}$ water and space heating requires only $28^\circ\text{C}-32^\circ\text{C}$, heat pumps enforce **Warmwasservorrang** (DHW priority via a motorized 3-way valve). 
-
-We considered whether BREAST should decouple DHW into a dedicated midday slot to avoid interrupting floor heating during cold night runs.
-
-### The Decisive Factor: The 120L Buffer Tank
-The installation includes a **120L heating buffer tank** (*Pufferspeicher / Trennspeicher*). 
-* When the heat pump diverts output to charge the hot water cylinder for 45 minutes, the secondary circulation pump draws heat from the 120L buffer into the underfloor heating without interruption.
-* Combined with the thermal mass of the floor screed, the building never experiences a temperature drop.
-* **Decision:** Keeping both circuits on a **unified schedule** (running during the cheapest spot hours) maximizes electricity cost savings, prevents fragmented switch points, and provides a vastly simpler user experience.
-
----
-
-## 7. Single SwitchPoint & Midnight Boundary Handling
-
-### The Problem
-When the cheapest spot price block terminates at the end of the day (`24:00`), standard schedulers often force an extra switch point at `23:45` to turn OFF, wasting 15 minutes of the cheapest power. However, setting only a single ON switch point risked the heat pump inheriting the ON state across midnight into the next day.
-
-### The Solution
-Refined [`SwitchProgramScheduler.kt`](../app/src/main/java/de/breast/optimizer/SwitchProgramScheduler.kt) to support single switch points extending up to `24:00` while ensuring that when the next day's schedule is pushed, its leading state is explicitly grounded, eliminating status leakage without burning switch points.
+### 3.4 Budget Cap Enforcement & Multi-Objective Arbitrage Bugs (Consolidated)
+* **Issue A — Multi-Objective Budget Undercutting:** Formulating `rawBudget` as total daily euro spend caused normalized cost to approach $0$ as runtime shrank, so Budget Priority ($w_{\text{budget}} = 0.60$) collapsed `6.0h` requests down to `1.5h`.
+  * *Fix:* Redefined $J_{\text{budget}} = \bar{c}_{\text{gross}}$ (price-arbitrage rate per kWh) with a non-negative runtime floor and explicit deficit penalty $2.5 \cdot (\max(0, t_{\text{target}} - t_{\text{dur}}))^{1.6}$, plus Two-Stage Budget Evaluation with Marginal Cost Edge Shaving ($c_{\text{gross}} / \text{COP}$).
+* **Issue B — Non-Holistic Mode Budget Bypass:** `AndroidPrefsStores.buildScheduleConfig()` previously set `dailyBudgetEuro = if (isHolistic) dailyBudgetEuro else null`, disabling budget cuts in Standard mode, while `EditText` inputs only persisted on focus loss.
+  * *Fix:* Unconditionally passed `dailyBudgetEuro`, added real-time `addTextChangedListener` persistence, and called `saveInputsToSettings()` before manual syncs.
+* **Known Limitation (Noted Nov 29):** `dailyBudgetEuro` currently caps the active CH window cost (`metrics.euroCost`); Sunday `12:00` eHeater disinfection (`+3.33 €`) and setback draw are reported in the 24h total (`8.27 €` on Nov 29) without triggering a CH budget cut.
 
 ---
 
-## 8. Android Background Execution: Alarms vs JobScheduler
+## Part IV — Telemetry, Thermodynamics & Adaptive Calibration
 
-### The Problem
-Android's `JobScheduler` imposes a strict **15-minute minimum periodic interval** (`JobInfo.getMinPeriodMillis()`) and allows the OS to delay jobs unpredictably under Doze. This made testing and high-frequency telemetry logging impossible.
+### 4.1 Empirical Linear Regression vs. Physical HPC410 Non-Linear Curvature
+* **Problem:** Fitting $T_{\text{supply}} = a - b \cdot T_{\text{outdoor}}$ over narrow mild-weather bands ($10^\circ\text{C}–16^\circ\text{C}$) produced erratic slopes ($0.05–1.20$) unrelated to the real Bosch heating curve.
+* **Resolution:** Replaced linear regression with the physical **Bosch HPC 410 / Buderus Logamatic** exponential curve:
+  $$T_{\text{supply}} = T_{\text{base}} + \frac{T_{\text{design}} - T_{\text{base}}}{(-10 - 20)^\alpha} \cdot (T_{\text{outdoor}} - 20)^\alpha + \Delta T_{\text{parallel}}, \quad \alpha \approx 0.8$$
+  overlaying live steady-state and transient telemetry directly against the manufacturer reference curve.
 
-### The Solution
-We adopted a dual background execution strategy in [`AutoScheduleDaemon.kt`](../app/src/main/java/de/breast/daemon/AutoScheduleDaemon.kt):
-1. **Daily / Hourly Schedule Sync:** Handled via `JobScheduler` (`SpotScheduleJobService`) for battery-friendly daily price checks between 12:00 and 15:00 CET.
-2. **High-Frequency Telemetry Sampling:** Driven by `AlarmManager.setAndAllowWhileIdle()` with `SCHEDULE_EXACT_ALARM`, triggering `BootCompletedReceiver` at the user's exact chosen frequency (down to **1 minute**), persisting snapshots to SQLite even during deep sleep.
+### 4.2 `AdaptivePowerObserver` Yesterday/Today Ping-Pong & UTC Date Mismatch (Nov 2026 Incident)
+* **Symptom:** `learned_power_cycle_count` inflated from `89` (Nov 19) to `153` (Nov 28) — `+64` cycles in 9 days — and Nov 28 `13:07` logs showed both `2026-11-27` (`P_ref = 0.42 kW`) and incomplete `2026-11-28` (`E = 11.00 kWh, t = 11.6h -> P_ref = 0.70 kW`) calibrating back-to-back in one run.
+* **Root Cause:**
+  1. `AutoScheduleDaemon` passed `listOf(yesterday, today)` whenever `now >= 12:00`, while `AdaptivePowerObserver` persisted only a single `lastLearnedPowerDate` string — causing every afternoon run to overwrite `yesterday -> today` and re-learn both dates on the next run.
+  2. `AdaptivePowerObserver.performOnlineCalibration()` filtered snapshots by `s.timestampIso.startsWith(dateStr)` (**UTC** prefix) rather than `Europe/Berlin` local calendar day, shifting the `23:00–24:00 CET` hour across Bosch eMon daily buckets.
+* **Resolution:**
+  1. Restricted `AutoScheduleDaemon` to calibrate strictly on **completed `today.minusDays(1)`**.
+  2. Enforced a monotonic `date <= lastLearnedPowerDate` guard in [`AdaptivePowerObserver.kt`](../app/src/main/java/de/breast/telemetry/AdaptivePowerObserver.kt) and switched snapshot filtering to `Instant.ofEpochSecond(s.epochSeconds).atZone(SpotPriceClient.BERLIN_ZONE).toLocalDate() == targetDate`.
 
----
+### 4.3 Sub-3°C `demand = frost` Out-of-Window Heating & `22h` Inter-Day Gaps (Nov 2026 Incident)
+* **Symptom:** Once outdoor temps dropped below `3°C` (Nov 20–29), Bosch ran `14–16.3 h/day` in `demand = frost`, with **`5.9–8.0 h/day` outside BREAST's scheduled cheap windows** (e.g., `51–93%` modulation during `eco @ 17.0°C` overnight/evening). Three days (Nov 21: `21.8h`, Nov 25: `21.2h`, Nov 28: `22.2h`) exceeded the nominal `16h` off-gap limit.
+* **Root Cause:** Below `~3°C`, Bosch K30's `eco @ 17.0°C` reduced/frost mode does not shut the compressor off completely once the screed cools toward `22.5°C`. Meanwhile, `maxAllowedInterDayOffHours = 16.0` in [`HolisticScheduleOptimizer.kt`](../app/src/main/java/de/breast/optimizer/HolisticScheduleOptimizer.kt) applied only a mild penalty (`0.5 * excess^1.3`) to `rawComfort`, which spot-price weights easily overrode.
+* **Resolution:** Strengthened the inter-day gap penalty in freezing weather (`avgDayOutdoorT <= 4.0°C`) across `rawComfort`, `rawEfficiency`, and `rawBudget` (`frostGapBudgetPenalty`) so the optimizer avoids `21–22h` gaps that trigger expensive evening frost-mode rebounds.
 
-## 9. Empirical Linear Regression vs Physical HPC410 Non-Linear Curvature
-
-### The Problem
-Early iterations implemented an empirical linear regression engine ($T_{\text{supply}} = a - b \cdot T_{\text{outdoor}}$) on recorded central heating telemetry points. While statistically simple, linear regression proved physically inaccurate because:
-1. Heating plant supply curves are inherently non-linear; radiator and underfloor emitters exhibit exponential heat output characteristics ($\dot{Q} \propto (T_{\text{flow}} - T_{\text{room}})^n$).
-2. During mild weather seasons ($10^\circ\text{C} - 16^\circ\text{C}$), outdoor temperatures hover in a tight band. Linear regression on noisy telemetry produced erratic slopes ($0.05$ to $1.20$), having no relationship to the true Bosch control curve.
-
-### The Solution
-We eliminated the empirical linear fit and implemented the exact non-linear physical curve equation utilized by the **Bosch HPC 410 / Buderus Logamatic** controller:
-$$T_{\text{supply}} = T_{\text{base}} + \frac{T_{\text{design}} - T_{\text{base}}}{(-10 - 20)^\alpha} \cdot (T_{\text{outdoor}} - 20)^\alpha + \Delta T_{\text{parallel}}$$
-where $\alpha \approx 0.8$. The visualizer displays real steady-state and transient scatter points overlaid directly onto this true physical reference curve.
-
----
-
-## 10. Multi-Objective Optimization: Budget Priority Undercutting Bug
-
-### The Problem
-In early Holistic Optimization iterations, `rawBudget` was formulated as total daily electricity spend:
-$$J_{\text{budget}} = \sum_{t} \left(\frac{c_{\text{gross}}(t)}{100} \cdot P_{\text{el}} \cdot \Delta t\right)$$
-When normalized against other objectives into $[0, 1]$, shorter durations naturally resulted in lower total euro cost ($J_{\text{budget}} \to 0$ as duration $\to 0$). Under Budget Priority mode ($w_{\text{budget}} = 0.60$), the savings from reducing runtime always outweighed the comfort deficit penalty, causing the optimizer to severely undercut the user's requested runtime (e.g. cutting 6.0h down to 1.5h).
-
-### The Solution
-We redefined the budget objective to optimize **price arbitrage** (seeking the lowest electricity rate per delivered kWh) rather than minimizing duration:
-
-$$J_{\text{budget}} = \bar{c}_{\text{gross}} = \frac{1}{N} \sum_{t \in W} c_{\text{gross}}(t)$$
-
-combined with an explicit runtime deficit penalty:
-
-$$\text{Penalty}_{\text{deficit}} = 2.5 \cdot (\max(0, t_{\text{target}} - t_{\text{dur}}))^{1.6}$$
-
-This guarantees the optimizer maintains the user's requested runtime duration (e.g. 6.0h) while targeting the absolute lowest-price hours of the day.
+### 4.4 Missing Spot Prices (`94% NULL`) in 15-Minute Telemetry Snapshots (Nov 2026 Incident)
+* **Symptom:** `73–80` of `~80` daily snapshots in `telemetry_snapshots` had `spot_gross_ct = NULL`.
+* **Root Cause:** Only `AutoScheduleDaemon.runHourlyCheckCycle()` attached spot prices; `ScheduleAlarmReceiver` (`ACTION_TELEMETRY_TICK`) and `MainActivity` manual/pull-to-refresh polls called `getHeatPumpTelemetry(gatewayId)` without spot context.
+* **Resolution:** Added [`AndroidPrefsSpotCache`](../app/src/main/java/de/breast/auth/AndroidPrefsStores.kt) populated whenever `AutoScheduleDaemon` fetches Day-Ahead slots (with one-time cache-miss seeding in `ScheduleAlarmReceiver`), wiring `spotPriceGrossCt` and `spotPriceNetCt` into all 15-minute background and foreground telemetry polls.
 
 ---
 
-## 11. Android 15 (targetSdk 35) Edge-to-Edge Soft Keyboard Overlap
+## Part V — Android Platform & Runtime Engineering
 
-### The Problem
-Targeting Android 15 (API 35) automatically enforces Edge-to-Edge rendering. Standard `android:windowSoftInputMode="adjustResize"` alone fails to compress the view hierarchy above the on-screen software keyboard. Tapping on input fields (such as Daily Budget or Avg Power Draw) caused the keyboard to obscure the input boxes and skew the parent `ScrollView`.
+### 5.1 Background Execution: `JobScheduler` vs. `AlarmManager`
+* **Problem:** Android `JobScheduler` enforces a 15-minute minimum period and defers periodic jobs under Doze, breaking high-frequency telemetry logging.
+* **Resolution:** Dual execution in [`AutoScheduleDaemon.kt`](../app/src/main/java/de/breast/daemon/AutoScheduleDaemon.kt): `JobScheduler` (`SpotScheduleJobService`) handles daily Day-Ahead syncs, while `AlarmManager.setAndAllowWhileIdle()` (`ScheduleAlarmReceiver`, `android:exported="false"`) drives exact `1–60 min` telemetry ticks and is restored across reboots by `BootCompletedReceiver`.
 
-### The Solution
-In [`MainActivity.kt`](../app/src/main/java/de/breast/ui/MainActivity.kt):
-1. Configured `ScrollView` with `isFillViewport = true`.
-2. Applied dynamic window insets via `ViewCompat.setOnApplyWindowInsetsListener`:
-   ```kotlin
-   val imeInsets = insets.getInsets(WindowInsetsCompat.Type.ime() or WindowInsetsCompat.Type.systemBars())
-   scroll.setPadding(0, 0, 0, imeInsets.bottom)
-   ```
-3. Added focus listeners that smoothly scroll focused fields into clear view above the keyboard.
+### 5.2 Android 15 (`targetSdk 35`) Edge-to-Edge IME Overlap
+* **Problem:** Android 15 enforces Edge-to-Edge rendering where `adjustResize` alone fails to push `ScrollView` inputs above the soft keyboard.
+* **Resolution:** Configured `ScrollView.isFillViewport = true`, applied `ViewCompat.setOnApplyWindowInsetsListener` for `systemBars() or displayCutout() or ime()`, and scrolled focused fields cleanly into view in [`MainActivity.kt`](../app/src/main/java/de/breast/ui/MainActivity.kt).
 
----
-
-## 12. Non-Holistic Scheduling Budget Bypass Bug
-
-### The Problem
-When testing in non-holistic (Standard) mode, the daily budget limit failed to truncate operating hours when electricity costs exceeded the cap.
-
-### Root Cause Analysis
-In `AndroidPrefsStores.kt`, `buildScheduleConfig()` contained:
-```kotlin
-dailyBudgetEuro = if (isHolistic) dailyBudgetEuro else null
-```
-When Holistic Optimization was toggled off (`isHolistic = false`), `dailyBudgetEuro` was explicitly forced to `null`, completely bypassing the budget-cutting logic. Furthermore, input fields in the UI were only saved on focus loss, meaning clicking "Sync" directly from the keyboard could leave newly typed values uncommitted.
-
-### The Solution
-1. Unconditionally passed `dailyBudgetEuro = dailyBudgetEuro` to `SwitchScheduleConfig`.
-2. Added `addTextChangedListener` on `budgetInput` and `powerInput` to commit edits immediately in real time.
-3. Added explicit calls to `saveInputsToSettings()` at the beginning of all manual schedule sync triggers.
+### 5.3 JVM 255-Parameter Limit on Kotlin `data class AppStrings` (`ClassFormatError`)
+* **Symptom (Nov 15, 2026):** Adding 11 localized fields for the schedule comparison dialog to `AppStrings` compiled cleanly with `kotlinc` but threw `java.lang.ClassFormatError: Too many arguments in method signature in class file de/breast/ui/AppStrings` at JVM classload time (caught by unit tests before device deployment).
+* **Root Cause:** JVM/ART methods cap parameter descriptors at 255 slots; Kotlin `data class` constructors and generated `copy$default` methods (which add `this`, bitmask `int`s, and a marker `Object`) hit that ceiling around ~245 properties.
+* **Resolution:** Extracted the modal strings into a separate `ScheduleChallengeStrings` data class (`BreastI18n.challengeStringsFor(lang)`) alongside `NotificationStrings` and `DisinfectionStrings` in [`BreastI18n.kt`](../app/src/main/java/de/breast/ui/BreastI18n.kt).
 
 ---
 
-## 13. Prior Art & Open-Source Lineage
+## Part VI — Prior Art & Open-Source Lineage
 
-The reverse-engineering and protocol mapping in BREAST Heatpump was not achieved entirely in isolation, but stands on key foundations established by earlier open-source investigations into the Bosch Thermotechnology cloud:
-
-1. **`guim31/gladys-bosch-homecom` (Guillaume Morin):**
-   * Identified the primary PointT cloud API gateway domain (`pointt-api.bosch-thermotechnology.com/pointt-api/api/v1`), gateway query routes (`/gateways`), and foundational JSON structure for reading telemetry nodes and recordings.
-2. **`serbanb11/bosch-homecom-hass` (@serbanb11):**
-   * The comprehensive Home Assistant integration documentation that established the crucial architectural distinction between **K30 RF** (cloud-only API) and **K40 RF** (local LAN pairing), preventing wasted effort attempting local token requests on K30 hardware.
-3. **`karl2510/homecom_alt` (@karl2510):**
-   * Invaluable technical reference for the Bosch SingleKey ID OAuth2 PKCE authorization flow (`singlekey-id.com/auth/connect/authorize`), client ID scopes (`pointt.gateway.resource.dashapp`, `pointt.castt.flow.token-exchange`, etc.), and mobile URI scheme handling.
-4. **`pschmitt/bosch-thermostat-client-python` (Pawel Schmitt & contributors):**
-   * Pioneering groundwork reverse-engineering the nested Bosch resource trees, read/write permissions, and Buderus/Bosch thermostat characteristics.
-5. **Weather & Spot Price Infrastructure:**
-   * **Open-Meteo** and **Deutscher Wetterdienst (DWD)** for high-precision local solar and temperature forecasts.
-   * **Fraunhofer ISE Energy-Charts** and **aWATTar** for European EPEX Spot day-ahead electricity prices.
+BREAST Heatpump builds on foundational reverse-engineering work by the Bosch Thermotechnology open-source community:
+1. **`guim31/gladys-bosch-homecom` (Guillaume Morin):** PointT cloud API domain (`pointt-api.bosch-thermotechnology.com/pointt-api/api/v1`), `/gateways` routes, and resource/recording JSON structures.
+2. **`serbanb11/bosch-homecom-hass` (@serbanb11):** Architectural distinction between **K30 RF** (cloud-only) and **K40 RF** (local LAN API).
+3. **`karl2510/homecom_alt` (@karl2510):** Bosch SingleKey ID OAuth2 PKCE flow, client ID scopes (`pointt.gateway.resource.dashapp`, `pointt.castt.flow.token-exchange`), and mobile redirect scheme.
+4. **`pschmitt/bosch-thermostat-client-python` (Pawel Schmitt & contributors):** Bosch/Buderus nested resource tree mapping and thermostat characteristics.
+5. **Weather & Spot Price Infrastructure:** Open-Meteo / DWD ICON for hourly ambient & solar forecasts; Vattenfall Davis, Fraunhofer ISE Energy-Charts, and aWATTar for EPEX Spot `DE-LU` prices.

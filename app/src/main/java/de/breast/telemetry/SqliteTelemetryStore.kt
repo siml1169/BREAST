@@ -7,8 +7,42 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+
+@Serializable
+data class EnforcedScheduleRecord(
+    val id: Long = 0L,
+    val targetDate: String,
+    val dayOfWeekCode: String,
+    val hcSignature: String,
+    val dhwSignature: String = "",
+    val startMinute: Int,
+    val endMinute: Int,
+    val durationMinutes: Int,
+    val targetTempC: Double,
+    val avgGrossCtPerKwh: Double = 0.0,
+    val avgSpotNetCtPerKwh: Double = 0.0,
+    val estWindowCostEuro: Double = 0.0,
+    val estDailyCostEuro: Double = 0.0,
+    val estElectricityKwh: Double = 0.0,
+    val estAveragePowerKw: Double = 0.0,
+    val estModulationPct: Double = 0.0,
+    val estOutdoorTempC: Double? = null,
+    val estCop: Double? = null,
+    val preferenceId: String = "balanced",
+    val enforcedAtIso: String,
+    val status: String = STATUS_ENFORCED,
+    val summaryText: String? = null,
+    val physicsBreakdown: String? = null
+) {
+    companion object {
+        const val STATUS_ENFORCED = "ENFORCED"
+        const val STATUS_SUPERSEDED = "SUPERSEDED"
+        const val STATUS_KEPT_BY_USER = "KEPT_BY_USER"
+    }
+}
 
 interface TelemetryStore {
     suspend fun recordSnapshot(snapshot: HeatPumpTelemetrySnapshot)
@@ -21,6 +55,9 @@ interface TelemetryStore {
     suspend fun exportAsCsv(): String
     suspend fun exportAsJson(): String
     suspend fun computeWindowAverages(limit: Int = 25000): TelemetryWindowAverage?
+    suspend fun recordEnforcedSchedule(record: EnforcedScheduleRecord) {}
+    suspend fun getLatestEnforcedSchedule(targetDate: String): EnforcedScheduleRecord? = null
+    suspend fun getEnforcedSchedules(limit: Int = 60): List<EnforcedScheduleRecord> = emptyList()
 }
 
 data class TelemetryWindowAverage(
@@ -40,7 +77,7 @@ class SqliteTelemetryStore(
 
     companion object {
         const val DB_NAME = "breast_telemetry.db"
-        const val DB_VERSION = 2
+        const val DB_VERSION = 3
 
         const val TABLE_SNAPSHOTS = "telemetry_snapshots"
         const val COL_ID = "id"
@@ -57,12 +94,71 @@ class SqliteTelemetryStore(
         const val COL_SPOT_GROSS_CT = "spot_gross_ct"
         const val COL_SPOT_NET_CT = "spot_net_ct"
         const val COL_DHW_TEMP = "dhw_temp"
+
+        const val TABLE_ENFORCED_SCHEDULES = "enforced_schedules"
+        const val COL_SCHED_TARGET_DATE = "target_date"
+        const val COL_SCHED_DAY_CODE = "day_of_week"
+        const val COL_SCHED_HC_SIG = "hc_signature"
+        const val COL_SCHED_DHW_SIG = "dhw_signature"
+        const val COL_SCHED_START_MIN = "start_minute"
+        const val COL_SCHED_END_MIN = "end_minute"
+        const val COL_SCHED_DURATION_MIN = "duration_minutes"
+        const val COL_SCHED_TARGET_TEMP = "target_temp_c"
+        const val COL_SCHED_AVG_GROSS_CT = "avg_gross_ct"
+        const val COL_SCHED_AVG_NET_CT = "avg_spot_net_ct"
+        const val COL_SCHED_WIN_COST_EUR = "est_window_cost_eur"
+        const val COL_SCHED_DAILY_COST_EUR = "est_daily_cost_eur"
+        const val COL_SCHED_ELEC_KWH = "est_electricity_kwh"
+        const val COL_SCHED_AVG_POWER_KW = "est_average_power_kw"
+        const val COL_SCHED_MOD_PCT = "est_modulation_pct"
+        const val COL_SCHED_OUTDOOR_TEMP = "est_outdoor_temp_c"
+        const val COL_SCHED_COP = "est_cop"
+        const val COL_SCHED_PREF_ID = "preference_id"
+        const val COL_SCHED_ENFORCED_AT = "enforced_at_iso"
+        const val COL_SCHED_STATUS = "status"
+        const val COL_SCHED_SUMMARY = "summary_text"
+        const val COL_SCHED_PHYSICS = "physics_breakdown"
     }
 
     private val json = Json {
         ignoreUnknownKeys = true
         prettyPrint = true
         encodeDefaults = true
+    }
+
+    private fun createEnforcedSchedulesTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS $TABLE_ENFORCED_SCHEDULES (
+                $COL_ID INTEGER PRIMARY KEY AUTOINCREMENT,
+                $COL_SCHED_TARGET_DATE TEXT NOT NULL,
+                $COL_SCHED_DAY_CODE TEXT NOT NULL,
+                $COL_SCHED_HC_SIG TEXT NOT NULL,
+                $COL_SCHED_DHW_SIG TEXT NOT NULL DEFAULT '',
+                $COL_SCHED_START_MIN INTEGER NOT NULL,
+                $COL_SCHED_END_MIN INTEGER NOT NULL,
+                $COL_SCHED_DURATION_MIN INTEGER NOT NULL,
+                $COL_SCHED_TARGET_TEMP REAL NOT NULL,
+                $COL_SCHED_AVG_GROSS_CT REAL NOT NULL DEFAULT 0.0,
+                $COL_SCHED_AVG_NET_CT REAL NOT NULL DEFAULT 0.0,
+                $COL_SCHED_WIN_COST_EUR REAL NOT NULL DEFAULT 0.0,
+                $COL_SCHED_DAILY_COST_EUR REAL NOT NULL DEFAULT 0.0,
+                $COL_SCHED_ELEC_KWH REAL NOT NULL DEFAULT 0.0,
+                $COL_SCHED_AVG_POWER_KW REAL NOT NULL DEFAULT 0.0,
+                $COL_SCHED_MOD_PCT REAL NOT NULL DEFAULT 0.0,
+                $COL_SCHED_OUTDOOR_TEMP REAL,
+                $COL_SCHED_COP REAL,
+                $COL_SCHED_PREF_ID TEXT NOT NULL DEFAULT 'balanced',
+                $COL_SCHED_ENFORCED_AT TEXT NOT NULL,
+                $COL_SCHED_STATUS TEXT NOT NULL DEFAULT 'ENFORCED',
+                $COL_SCHED_SUMMARY TEXT,
+                $COL_SCHED_PHYSICS TEXT
+            )
+            """.trimIndent()
+        )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS idx_enforced_sched_date_status ON $TABLE_ENFORCED_SCHEDULES ($COL_SCHED_TARGET_DATE, $COL_SCHED_STATUS, $COL_ID)"
+        )
     }
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -89,6 +185,7 @@ class SqliteTelemetryStore(
         db.execSQL(
             "CREATE INDEX IF NOT EXISTS idx_telemetry_epoch ON $TABLE_SNAPSHOTS ($COL_EPOCH_SECONDS)"
         )
+        createEnforcedSchedulesTable(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -96,6 +193,9 @@ class SqliteTelemetryStore(
             runCatching {
                 db.execSQL("ALTER TABLE $TABLE_SNAPSHOTS ADD COLUMN $COL_DHW_TEMP REAL")
             }
+        }
+        if (oldVersion < 3) {
+            createEnforcedSchedulesTable(db)
         }
     }
 
@@ -259,6 +359,140 @@ class SqliteTelemetryStore(
             spotPriceGrossCt = getDoubleOrNull(COL_SPOT_GROSS_CT),
             spotPriceNetCt = getDoubleOrNull(COL_SPOT_NET_CT),
             dhwTempC = cursor.getColumnIndex(COL_DHW_TEMP).takeIf { it >= 0 }?.let { if (cursor.isNull(it)) null else cursor.getDouble(it) }
+        )
+    }
+
+    override suspend fun recordEnforcedSchedule(record: EnforcedScheduleRecord) = withContext(Dispatchers.IO) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            // Skip duplicate insert if identical active ENFORCED schedule is already realized for this date
+            if (record.status == EnforcedScheduleRecord.STATUS_ENFORCED) {
+                var alreadyRealized = false
+                db.rawQuery(
+                    """
+                    SELECT $COL_SCHED_HC_SIG, $COL_SCHED_DHW_SIG, $COL_SCHED_TARGET_TEMP
+                    FROM $TABLE_ENFORCED_SCHEDULES
+                    WHERE $COL_SCHED_TARGET_DATE = ? AND $COL_SCHED_STATUS = ?
+                    ORDER BY $COL_ID DESC LIMIT 1
+                    """.trimIndent(),
+                    arrayOf(record.targetDate, EnforcedScheduleRecord.STATUS_ENFORCED)
+                ).use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val existingHc = cursor.getString(0)
+                        val existingDhw = cursor.getString(1)
+                        val existingTemp = cursor.getDouble(2)
+                        alreadyRealized = existingHc == record.hcSignature &&
+                            existingDhw == record.dhwSignature &&
+                            kotlin.math.abs(existingTemp - record.targetTempC) < 0.05
+                    }
+                }
+                if (alreadyRealized) {
+                    db.setTransactionSuccessful()
+                    return@withContext
+                }
+                val supersede = ContentValues().apply {
+                    put(COL_SCHED_STATUS, EnforcedScheduleRecord.STATUS_SUPERSEDED)
+                }
+                db.update(
+                    TABLE_ENFORCED_SCHEDULES,
+                    supersede,
+                    "$COL_SCHED_TARGET_DATE = ? AND $COL_SCHED_STATUS = ?",
+                    arrayOf(record.targetDate, EnforcedScheduleRecord.STATUS_ENFORCED)
+                )
+            }
+
+            val values = ContentValues().apply {
+                put(COL_SCHED_TARGET_DATE, record.targetDate)
+                put(COL_SCHED_DAY_CODE, record.dayOfWeekCode)
+                put(COL_SCHED_HC_SIG, record.hcSignature)
+                put(COL_SCHED_DHW_SIG, record.dhwSignature)
+                put(COL_SCHED_START_MIN, record.startMinute)
+                put(COL_SCHED_END_MIN, record.endMinute)
+                put(COL_SCHED_DURATION_MIN, record.durationMinutes)
+                put(COL_SCHED_TARGET_TEMP, record.targetTempC)
+                put(COL_SCHED_AVG_GROSS_CT, record.avgGrossCtPerKwh)
+                put(COL_SCHED_AVG_NET_CT, record.avgSpotNetCtPerKwh)
+                put(COL_SCHED_WIN_COST_EUR, record.estWindowCostEuro)
+                put(COL_SCHED_DAILY_COST_EUR, record.estDailyCostEuro)
+                put(COL_SCHED_ELEC_KWH, record.estElectricityKwh)
+                put(COL_SCHED_AVG_POWER_KW, record.estAveragePowerKw)
+                put(COL_SCHED_MOD_PCT, record.estModulationPct)
+                record.estOutdoorTempC?.let { put(COL_SCHED_OUTDOOR_TEMP, it) } ?: putNull(COL_SCHED_OUTDOOR_TEMP)
+                record.estCop?.let { put(COL_SCHED_COP, it) } ?: putNull(COL_SCHED_COP)
+                put(COL_SCHED_PREF_ID, record.preferenceId)
+                put(COL_SCHED_ENFORCED_AT, record.enforcedAtIso)
+                put(COL_SCHED_STATUS, record.status)
+                record.summaryText?.let { put(COL_SCHED_SUMMARY, it) } ?: putNull(COL_SCHED_SUMMARY)
+                record.physicsBreakdown?.let { put(COL_SCHED_PHYSICS, it) } ?: putNull(COL_SCHED_PHYSICS)
+            }
+            db.insert(TABLE_ENFORCED_SCHEDULES, null, values)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        Unit
+    }
+
+    override suspend fun getLatestEnforcedSchedule(targetDate: String): EnforcedScheduleRecord? = withContext(Dispatchers.IO) {
+        readableDatabase.rawQuery(
+            """
+            SELECT * FROM $TABLE_ENFORCED_SCHEDULES
+            WHERE $COL_SCHED_TARGET_DATE = ? AND $COL_SCHED_STATUS = ?
+            ORDER BY $COL_ID DESC LIMIT 1
+            """.trimIndent(),
+            arrayOf(targetDate, EnforcedScheduleRecord.STATUS_ENFORCED)
+        ).use { cursor ->
+            if (cursor.moveToFirst()) cursorToEnforcedSchedule(cursor) else null
+        }
+    }
+
+    override suspend fun getEnforcedSchedules(limit: Int): List<EnforcedScheduleRecord> = withContext(Dispatchers.IO) {
+        val list = mutableListOf<EnforcedScheduleRecord>()
+        readableDatabase.rawQuery(
+            "SELECT * FROM $TABLE_ENFORCED_SCHEDULES ORDER BY $COL_ID DESC LIMIT ?",
+            arrayOf(limit.toString())
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                list.add(cursorToEnforcedSchedule(cursor))
+            }
+        }
+        list
+    }
+
+    private fun cursorToEnforcedSchedule(cursor: Cursor): EnforcedScheduleRecord {
+        fun getDoubleOrNull(col: String): Double? {
+            val idx = cursor.getColumnIndexOrThrow(col)
+            return if (cursor.isNull(idx)) null else cursor.getDouble(idx)
+        }
+        fun getStringOrNull(col: String): String? {
+            val idx = cursor.getColumnIndexOrThrow(col)
+            return if (cursor.isNull(idx)) null else cursor.getString(idx)
+        }
+        return EnforcedScheduleRecord(
+            id = cursor.getLong(cursor.getColumnIndexOrThrow(COL_ID)),
+            targetDate = cursor.getString(cursor.getColumnIndexOrThrow(COL_SCHED_TARGET_DATE)),
+            dayOfWeekCode = cursor.getString(cursor.getColumnIndexOrThrow(COL_SCHED_DAY_CODE)),
+            hcSignature = cursor.getString(cursor.getColumnIndexOrThrow(COL_SCHED_HC_SIG)),
+            dhwSignature = cursor.getString(cursor.getColumnIndexOrThrow(COL_SCHED_DHW_SIG)),
+            startMinute = cursor.getInt(cursor.getColumnIndexOrThrow(COL_SCHED_START_MIN)),
+            endMinute = cursor.getInt(cursor.getColumnIndexOrThrow(COL_SCHED_END_MIN)),
+            durationMinutes = cursor.getInt(cursor.getColumnIndexOrThrow(COL_SCHED_DURATION_MIN)),
+            targetTempC = cursor.getDouble(cursor.getColumnIndexOrThrow(COL_SCHED_TARGET_TEMP)),
+            avgGrossCtPerKwh = cursor.getDouble(cursor.getColumnIndexOrThrow(COL_SCHED_AVG_GROSS_CT)),
+            avgSpotNetCtPerKwh = cursor.getDouble(cursor.getColumnIndexOrThrow(COL_SCHED_AVG_NET_CT)),
+            estWindowCostEuro = cursor.getDouble(cursor.getColumnIndexOrThrow(COL_SCHED_WIN_COST_EUR)),
+            estDailyCostEuro = cursor.getDouble(cursor.getColumnIndexOrThrow(COL_SCHED_DAILY_COST_EUR)),
+            estElectricityKwh = cursor.getDouble(cursor.getColumnIndexOrThrow(COL_SCHED_ELEC_KWH)),
+            estAveragePowerKw = cursor.getDouble(cursor.getColumnIndexOrThrow(COL_SCHED_AVG_POWER_KW)),
+            estModulationPct = cursor.getDouble(cursor.getColumnIndexOrThrow(COL_SCHED_MOD_PCT)),
+            estOutdoorTempC = getDoubleOrNull(COL_SCHED_OUTDOOR_TEMP),
+            estCop = getDoubleOrNull(COL_SCHED_COP),
+            preferenceId = cursor.getString(cursor.getColumnIndexOrThrow(COL_SCHED_PREF_ID)),
+            enforcedAtIso = cursor.getString(cursor.getColumnIndexOrThrow(COL_SCHED_ENFORCED_AT)),
+            status = cursor.getString(cursor.getColumnIndexOrThrow(COL_SCHED_STATUS)),
+            summaryText = getStringOrNull(COL_SCHED_SUMMARY),
+            physicsBreakdown = getStringOrNull(COL_SCHED_PHYSICS)
         )
     }
 }

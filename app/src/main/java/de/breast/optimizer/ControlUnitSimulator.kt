@@ -67,10 +67,11 @@ class ControlUnitSimulator(
     val standbyPowerKw: Double = 0.03,
     val parasiticBaselinePowerKw: Double = 0.050, // Generous 50W continuous baseline (secondary pump ~25W + electronics ~15W + primary pump)
     val baselineInternalGainsKw: Double = 0.35, // 350W domestic internal & solar heat gains
-    val dhwDailyElectricityKwh: Double = 0.0, // Ground-truth empirical DHW charging ~1.9 kWh
-    val dhwCycleDurationMinutes: Int = 75,
-    val dhwCyclePowerKw: Double = 1.35,
-    val minElecPowerKw: Double = 0.45,
+    val dhwDailyElectricityKwh: Double = 0.0,
+    val dhwCycleDurationMinutes: Int = 105,
+    val dhwCyclePowerKw: Double = 0.93,
+    val ratedMaxElecPowerKw: Double = 1.84,
+    val minElecPowerKw: Double = 0.25,
     val maxElecPowerKw: Double = 2.40,
     val estimatedElectricalPowerKw: Double? = null
 ) {
@@ -93,27 +94,23 @@ class ControlUnitSimulator(
     }
 
     /**
-     * Converts modulation percentage to compressor electrical power draw in kW,
-     * harmonized with dynamic thermodynamic reciprocal-lift COP.
+     * Converts modulation percentage to compressor electrical power draw in kW
+     * using single-phase linear multiplication (230V × 8A = 1.84 kW @ 100% modulation)
+     * plus parasitic baseline load.
      */
     fun predictElectricalPowerKw(modulationPct: Double, outdoorTempC: Double? = null): Double {
         if (modulationPct <= 0.0) return parasiticBaselinePowerKw
-        val cop = if (outdoorTempC != null) {
-            val flowTemp = comfortRoomTempC + heatingCurveSlope * (20.0 - outdoorTempC) + parallelShiftK
-            val deltaLift = max(4.0, flowTemp - outdoorTempC)
-            // Empirical reciprocal-lift formula: COP ~7.0 in mild autumn (16K lift) to COP ~4.1 in deep freeze (35K lift)
-            (1.0 / (0.00542 * deltaLift + 0.060)).coerceIn(1.8, 8.5)
+        val effectiveRatedKw = if (estimatedElectricalPowerKw != null && estimatedElectricalPowerKw > 0.1) {
+            if (kotlin.math.abs(estimatedElectricalPowerKw - 0.92) < 0.01) {
+                ratedMaxElecPowerKw
+            } else {
+                val pCompAt50 = max(0.15, estimatedElectricalPowerKw - parasiticBaselinePowerKw)
+                (pCompAt50 * 2.0).coerceIn(0.40, 4.00)
+            }
         } else {
-            3.5
+            ratedMaxElecPowerKw
         }
-        val compKw = if (estimatedElectricalPowerKw != null && estimatedElectricalPowerKw > 0.1) {
-            val pCompRef = max(0.15, estimatedElectricalPowerKw - parasiticBaselinePowerKw)
-            val modFactor = max(0.35, 0.35 + 0.65 * (modulationPct / 50.0))
-            pCompRef * modFactor
-        } else {
-            val thermalKw = (modulationPct / 100.0) * nominalThermalKw
-            thermalKw / cop
-        }
+        val compKw = (modulationPct.coerceIn(0.0, 100.0) / 100.0) * effectiveRatedKw
         return (compKw + parasiticBaselinePowerKw).coerceIn(minElecPowerKw, maxElecPowerKw)
     }
 
@@ -127,6 +124,7 @@ class ControlUnitSimulator(
      * @param rasterMinutes Duration of each slot in minutes (typically 15).
      * @param initialReturnTempC Starting screed return temperature at midnight (derived from recent telemetry or warm baseline).
      * @param targetDailyThermalEnergyNeedKwh Daily thermal energy requirement. When satisfied, compressor achieves equilibrium and shuts off.
+     * @param dhwSlotIndices Specific raster slot indices where the 3-way diverter valve switches to DHW mode (pausing space heating).
      */
     fun simulateSchedule(
         comfortStartMinute: Int,
@@ -135,11 +133,25 @@ class ControlUnitSimulator(
         slotGrossCtPerKwh: DoubleArray,
         rasterMinutes: Int = 15,
         initialReturnTempC: Double? = null,
-        targetDailyThermalEnergyNeedKwh: Double? = null
+        targetDailyThermalEnergyNeedKwh: Double? = null,
+        dhwSlotIndices: Set<Int> = emptySet()
     ): ScheduleSimulationResult {
         val slotsPerDay = 1440 / rasterMinutes
         val rasterH = rasterMinutes / 60.0
         val simulatedSlots = ArrayList<SimulatedSlotMetrics>(slotsPerDay)
+
+        val effectiveDhwSlots: Set<Int> = if (dhwSlotIndices.isNotEmpty()) {
+            dhwSlotIndices
+        } else if (dhwDailyElectricityKwh > 0.0) {
+            val comfortStartSlot = (comfortStartMinute / rasterMinutes).coerceIn(0, slotsPerDay - 1)
+            val comfortEndSlot = (comfortEndMinute / rasterMinutes).coerceIn(comfortStartSlot + 1, slotsPerDay)
+            val comfortCount = comfortEndSlot - comfortStartSlot
+            val fallbackCount = (dhwCycleDurationMinutes / rasterMinutes).coerceIn(1, max(1, comfortCount / 2))
+            val midStart = comfortStartSlot + max(0, (comfortCount - fallbackCount) / 2)
+            (midStart until min(comfortEndSlot, midStart + fallbackCount)).toSet()
+        } else {
+            emptySet()
+        }
 
         val midnightOutdoorT = if (hourlyTemps.isNotEmpty()) hourlyTemps[0] else 8.0
         val targetComfortReturn = estimateTargetReturnTempC(midnightOutdoorT, comfortRoomTempC)
@@ -155,6 +167,8 @@ class ControlUnitSimulator(
         var totalCostEuro = 0.0
         var windowElectricityKwh = 0.0
         var windowCostEuro = 0.0
+        var dhwElecKwh = 0.0
+        var dhwCostEuro = 0.0
         var activeMinutes = 0
         var sumActiveMod = 0.0
         var sumActivePower = 0.0
@@ -172,51 +186,59 @@ class ControlUnitSimulator(
             val grossCt = if (i < slotGrossCtPerKwh.size) slotGrossCtPerKwh[i] else 30.0
 
             val isComfort = startMin >= comfortStartMinute && endMin <= comfortEndMinute
+            val isDhwSlot = i in effectiveDhwSlots
             val currentTargetRoom = if (isComfort) comfortRoomTempC else setbackRoomTempC
             val targetReturnT = estimateTargetReturnTempC(outdoorT, currentTargetRoom)
 
             val needMoreHeat = targetDailyThermalEnergyNeedKwh == null || accumulatedThermalKwh < targetDailyThermalEnergyNeedKwh
             val thermalSatisfied = targetDailyThermalEnergyNeedKwh != null && accumulatedThermalKwh >= targetDailyThermalEnergyNeedKwh
 
-            // Closed-loop control unit hysteresis switching logic
-            if (!isComfort) {
-                // Outside scheduled comfort window, heat pump is in setback (compressor OFF)
-                compressorActive = false
-            } else {
-                if (!compressorActive) {
-                    // Compressor starts when in comfort window and return temp cools below cut-in threshold
-                    // and daily thermal energy demand has not yet been satisfied
-                    if (currentReturnT <= (targetReturnT - cutInHysteresisK) && needMoreHeat) {
-                        compressorActive = true
-                        cycleStartsCount++
-                    }
-                } else {
-                    // Compressor stops when reaching upper cut-out in comfort,
-                    // OR when the total daily thermal energy need has been completely fulfilled
-                    if (currentReturnT >= (targetReturnT + cutOutHysteresisK) || thermalSatisfied) {
-                        compressorActive = false
-                    }
-                }
-            }
-
-            // Inverter modulation & power computation
             val modPct: Double
             val thermalKw: Double
             val elecPowerKw: Double
+            val slotCompressorActive: Boolean
 
-            if (compressorActive) {
-                modPct = predictModulationPct(outdoorT)
+            if (isDhwSlot) {
+                // Single-compressor 3-way diverter valve switched to DHW cylinder:
+                // Space heating to floor screed is paused (thermalKw = 0.0) -> no double counting!
+                modPct = 48.0
                 elecPowerKw = predictElectricalPowerKw(modPct, outdoorT)
-                thermalKw = (modPct / 100.0) * nominalThermalKw
-                activeMinutes += rasterMinutes
-                sumActiveMod += modPct
-                sumActivePower += elecPowerKw
-                activeSlotCount++
-                accumulatedThermalKwh += thermalKw * rasterH
-            } else {
-                modPct = 0.0
                 thermalKw = 0.0
-                elecPowerKw = if (isComfort) parasiticBaselinePowerKw else standbyPowerKw
+                slotCompressorActive = false
+                compressorActive = false
+            } else {
+                // Closed-loop control unit hysteresis switching logic for Space Heating
+                if (!isComfort) {
+                    // Outside scheduled comfort window, heat pump is in setback (compressor OFF)
+                    compressorActive = false
+                } else {
+                    if (!compressorActive) {
+                        if (currentReturnT <= (targetReturnT - cutInHysteresisK) && needMoreHeat) {
+                            compressorActive = true
+                            cycleStartsCount++
+                        }
+                    } else {
+                        if (currentReturnT >= (targetReturnT + cutOutHysteresisK) || thermalSatisfied) {
+                            compressorActive = false
+                        }
+                    }
+                }
+
+                slotCompressorActive = compressorActive
+                if (compressorActive) {
+                    modPct = predictModulationPct(outdoorT)
+                    elecPowerKw = predictElectricalPowerKw(modPct, outdoorT)
+                    thermalKw = (modPct / 100.0) * nominalThermalKw
+                    activeMinutes += rasterMinutes
+                    sumActiveMod += modPct
+                    sumActivePower += elecPowerKw
+                    activeSlotCount++
+                    accumulatedThermalKwh += thermalKw * rasterH
+                } else {
+                    modPct = 0.0
+                    thermalKw = 0.0
+                    elecPowerKw = if (isComfort) parasiticBaselinePowerKw else standbyPowerKw
+                }
             }
 
             val slotKwh = elecPowerKw * rasterH
@@ -224,7 +246,10 @@ class ControlUnitSimulator(
             totalElectricityKwh += slotKwh
             totalCostEuro += slotCostEuro
 
-            if (isComfort) {
+            if (isDhwSlot) {
+                dhwElecKwh += slotKwh
+                dhwCostEuro += slotCostEuro
+            } else if (isComfort) {
                 windowElectricityKwh += slotKwh
                 windowCostEuro += slotCostEuro
             }
@@ -254,7 +279,7 @@ class ControlUnitSimulator(
                     outdoorTempC = outdoorT,
                     targetReturnTempC = targetReturnT,
                     returnTempC = currentReturnT,
-                    isCompressorActive = compressorActive,
+                    isCompressorActive = slotCompressorActive || isDhwSlot,
                     modulationPct = modPct,
                     electricalPowerKw = elecPowerKw,
                     electricityKwh = slotKwh,
@@ -265,25 +290,6 @@ class ControlUnitSimulator(
 
         val avgActiveMod = if (activeSlotCount > 0) sumActiveMod / activeSlotCount else 0.0
         val avgActivePower = if (activeSlotCount > 0) sumActivePower / activeSlotCount else standbyPowerKw
-
-        // DHW empirical ground-truth allocation (scheduled during comfort window)
-        val dhwElecKwh = if (dhwDailyElectricityKwh > 0.0) dhwDailyElectricityKwh else 0.0
-        val dhwCostEuro: Double
-        if (dhwElecKwh > 0.0) {
-            val windowSlots = simulatedSlots.filter { it.isComfortSetpoint }
-            val avgWindowPrice = if (windowSlots.isNotEmpty()) {
-                windowSlots.map { if (it.index < slotGrossCtPerKwh.size) slotGrossCtPerKwh[it.index] else 30.0 }.average()
-            } else {
-                if (slotGrossCtPerKwh.isNotEmpty()) slotGrossCtPerKwh.average() else 30.0
-            }
-            dhwCostEuro = dhwElecKwh * (avgWindowPrice / 100.0)
-            windowElectricityKwh += dhwElecKwh
-            windowCostEuro += dhwCostEuro
-            totalElectricityKwh += dhwElecKwh
-            totalCostEuro += dhwCostEuro
-        } else {
-            dhwCostEuro = 0.0
-        }
 
         return ScheduleSimulationResult(
             simulatedSlots = simulatedSlots,

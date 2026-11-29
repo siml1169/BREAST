@@ -15,7 +15,9 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import de.breast.api.PointTApiClient
+import de.breast.api.SwitchProgramResource
 import de.breast.auth.AndroidPrefsScheduleStateStore
+import de.breast.auth.AndroidPrefsSpotCache
 import de.breast.auth.AndroidPrefsTokenStore
 import de.breast.auth.SingleKeyAuthException
 import de.breast.auth.SingleKeyAuthManager
@@ -23,8 +25,13 @@ import de.breast.auth.UserSettingsStore
 import de.breast.optimizer.DailySwitchSchedulePlan
 import de.breast.optimizer.HolisticOptimizationConfig
 import de.breast.optimizer.SwitchProgramScheduler
+import de.breast.optimizer.SwitchScheduleConfig
+import de.breast.optimizer.TimeWindow
 import de.breast.spot.SpotPriceClient
+import de.breast.spot.SpotPriceSlot
 import de.breast.spot.SpotPriceSource
+import de.breast.telemetry.EnforcedScheduleRecord
+import de.breast.telemetry.HeatPumpTelemetrySnapshot
 import de.breast.telemetry.SqliteTelemetryStore
 import de.breast.telemetry.TelemetryStore
 import de.breast.weather.WeatherForecastClient
@@ -75,13 +82,62 @@ interface ScheduleStateStore {
 }
 
 @Serializable
+enum class CurrentScheduleSource {
+    BREAST_DB,
+    MANUAL_OVERRIDE,
+    LEGACY_HP
+}
+
+@Serializable
+data class ScheduleChallenge(
+    val targetDate: String,
+    val dayOfWeekCode: String,
+    val isToday: Boolean,
+    val currentSource: CurrentScheduleSource,
+    val currentStartMinute: Int?,
+    val currentEndMinute: Int?,
+    val currentTempC: Double?,
+    val currentHcSignature: String,
+    val currentSummary: String?,
+    val currentEstCostEuro: Double?,
+    val currentDailyCostEuro: Double?,
+    val currentAvgGrossCt: Double?,
+    val currentElectricityKwh: Double?,
+    val currentOutdoorTempC: Double?,
+    val currentCop: Double?,
+    val isHalfRunTimeReached: Boolean,
+    val isMiddayLocked: Boolean,
+    val elapsedRuntimeMinutes: Int,
+    val totalCurrentMinutes: Int,
+    val challengerPlan: DailySwitchSchedulePlan,
+    val challengerSummary: String,
+    val changeReason: String
+)
+
+@Serializable
 data class HourlyCheckResult(
     val timestampIso: String,
     val checkedSpotApi: Boolean,
     val tomorrowPricesAvailable: Boolean,
     val pushedToHeatPump: Boolean,
     val syncedDates: List<String>,
-    val logs: List<String>
+    val logs: List<String>,
+    val pendingChallenges: List<ScheduleChallenge> = emptyList()
+)
+
+private data class LiveHpSnapshot(
+    val hcProg: SwitchProgramResource?,
+    val onSetpoint: String,
+    val offSetpoint: String,
+    val operationMode: String?,
+    val comfortTempC: Double?,
+    val signaturesByDay: Map<String, String>
+)
+
+private data class TargetEvaluationResult(
+    val planToSync: DailySwitchSchedulePlan? = null,
+    val challenge: ScheduleChallenge? = null,
+    val manualAdjustmentReason: String? = null
 )
 
 class AutoScheduleDaemon(
@@ -95,7 +151,8 @@ class AutoScheduleDaemon(
     private val spotSources: List<SpotPriceSource> = SpotPriceSource.ALL,
     private val weatherClient: WeatherForecastClient? = null,
     private val holisticConfig: HolisticOptimizationConfig? = null,
-    private val settingsStore: UserSettingsStore? = null
+    private val settingsStore: UserSettingsStore? = null,
+    private val onSpotSlotsFetched: ((List<SpotPriceSlot>) -> Unit)? = null
 ) {
     companion object {
         const val DAY_AHEAD_RELEASE_START_HOUR = 12
@@ -107,11 +164,121 @@ class AutoScheduleDaemon(
             val em = match.groupValues[4].toIntOrNull() ?: return null
             return eh * 60 + em
         }
+
+        fun extractEndMinuteFromSignature(sig: String): Int? {
+            if (sig.isBlank()) return null
+            val parsed = sig.split(";").mapNotNull { part ->
+                val kv = part.split(":")
+                if (kv.size == 2) {
+                    val min = kv[0].trim().toIntOrNull()
+                    val sp = kv[1].trim()
+                    if (min != null) min to sp else null
+                } else null
+            }.sortedBy { it.first }
+            val ecoIdx = parsed.indexOfLast {
+                it.second.equals("eco", ignoreCase = true) || it.second.equals("off", ignoreCase = true)
+            }
+            return if (ecoIdx > 0) parsed[ecoIdx].first else null
+        }
+
+        /**
+         * Promotes yesterday's Day-Ahead Tomorrow slot into Today's slot after midnight (or restores
+         * Today/Tomorrow from SQLite enforced_schedules if available) and drops stale past-day
+         * window cards so UI panels and early daemon returns never remain stuck on yesterday's date.
+         */
+        fun reconcileStateForDay(
+            state: ScheduleSyncState,
+            todayStr: String,
+            tomorrowStr: String,
+            dbTodayRecord: EnforcedScheduleRecord? = null,
+            dbTomorrowRecord: EnforcedScheduleRecord? = null
+        ): ScheduleSyncState {
+            val todayAlreadyCurrent = state.lastSyncedTodayDate == todayStr
+            val promotedFromTomorrow = !todayAlreadyCurrent && state.lastSyncedTomorrowDate == todayStr
+
+            val nextTodayDate: String?
+            val nextTodaySummary: String?
+            val nextTodayPhysics: String?
+            val nextTodayEndMin: Int?
+            var nextTempC = state.lastAppliedSliderTempC
+            var nextPrefId = state.appliedPreferenceId
+
+            when {
+                todayAlreadyCurrent -> {
+                    nextTodayDate = todayStr
+                    nextTodaySummary = state.todayWindowSummary ?: dbTodayRecord?.summaryText
+                    nextTodayPhysics = state.todayPhysicsBreakdown ?: dbTodayRecord?.physicsBreakdown
+                    nextTodayEndMin = state.todayWindowEndMinute ?: dbTodayRecord?.endMinute
+                }
+                promotedFromTomorrow -> {
+                    nextTodayDate = todayStr
+                    nextTodaySummary = state.tomorrowWindowSummary ?: dbTodayRecord?.summaryText
+                    nextTodayPhysics = state.tomorrowPhysicsBreakdown ?: dbTodayRecord?.physicsBreakdown
+                    nextTodayEndMin = state.tomorrowWindowEndMinute ?: dbTodayRecord?.endMinute
+                }
+                dbTodayRecord != null -> {
+                    nextTodayDate = todayStr
+                    nextTodaySummary = dbTodayRecord.summaryText
+                    nextTodayPhysics = dbTodayRecord.physicsBreakdown
+                    nextTodayEndMin = dbTodayRecord.endMinute
+                    nextTempC = dbTodayRecord.targetTempC
+                    nextPrefId = dbTodayRecord.preferenceId
+                }
+                else -> {
+                    nextTodayDate = null
+                    nextTodaySummary = null
+                    nextTodayPhysics = null
+                    nextTodayEndMin = null
+                }
+            }
+
+            val tomorrowAlreadyCurrent = state.lastSyncedTomorrowDate == tomorrowStr
+            val nextTomorrowDate: String?
+            val nextTomorrowSummary: String?
+            val nextTomorrowPhysics: String?
+            val nextTomorrowEndMin: Int?
+
+            when {
+                tomorrowAlreadyCurrent -> {
+                    nextTomorrowDate = tomorrowStr
+                    nextTomorrowSummary = state.tomorrowWindowSummary ?: dbTomorrowRecord?.summaryText
+                    nextTomorrowPhysics = state.tomorrowPhysicsBreakdown ?: dbTomorrowRecord?.physicsBreakdown
+                    nextTomorrowEndMin = state.tomorrowWindowEndMinute ?: dbTomorrowRecord?.endMinute
+                }
+                dbTomorrowRecord != null -> {
+                    nextTomorrowDate = tomorrowStr
+                    nextTomorrowSummary = dbTomorrowRecord.summaryText
+                    nextTomorrowPhysics = dbTomorrowRecord.physicsBreakdown
+                    nextTomorrowEndMin = dbTomorrowRecord.endMinute
+                }
+                else -> {
+                    nextTomorrowDate = null
+                    nextTomorrowSummary = null
+                    nextTomorrowPhysics = null
+                    nextTomorrowEndMin = null
+                }
+            }
+
+            return state.copy(
+                lastSyncedTodayDate = nextTodayDate,
+                lastSyncedTomorrowDate = nextTomorrowDate,
+                lastAppliedSliderTempC = nextTempC,
+                todayWindowSummary = nextTodaySummary,
+                tomorrowWindowSummary = nextTomorrowSummary,
+                todayPhysicsBreakdown = nextTodayPhysics,
+                tomorrowPhysicsBreakdown = nextTomorrowPhysics,
+                todayWindowEndMinute = nextTodayEndMin,
+                tomorrowWindowEndMinute = nextTomorrowEndMin,
+                appliedPreferenceId = nextPrefId
+            )
+        }
     }
 
     suspend fun runHourlyCheckCycle(
         now: ZonedDateTime = ZonedDateTime.now(SpotPriceClient.BERLIN_ZONE),
-        forcePush: Boolean = false
+        forcePush: Boolean = false,
+        interactiveChallengeCheck: Boolean = false,
+        approvedChallengeDates: Set<String> = emptySet()
     ): HourlyCheckResult {
         val logs = mutableListOf<String>()
         val nowIso = now.format(DateTimeFormatter.ISO_OFFSET_DATE_TIME)
@@ -128,7 +295,8 @@ class AutoScheduleDaemon(
         if (telemetryStore != null && settingsStore != null) {
             val snapshots = telemetryStore.getRecentSnapshots(limit = 2500)
             val latestSnap = snapshots.lastOrNull()
-            liveReturnTempC = latestSnap?.returnTempC
+            // Exclude DHW/disinfection coil return temps (36-66°C) so screed model never collapses to 0% mod
+            liveReturnTempC = HeatPumpTelemetrySnapshot.extractCleanScreedReturnTempC(snapshots)
             liveOutdoorTempC = latestSnap?.outdoorTempC
             liveDhwTankTempC = latestSnap?.dhwTempC
             val observer = de.breast.telemetry.AdaptiveThermalObserver(
@@ -146,13 +314,26 @@ class AutoScheduleDaemon(
             )
         }
 
-        val state = stateStore.loadState()
+        val rawState = stateStore.loadState()
+        val dbTodayRecord = telemetryStore?.getLatestEnforcedSchedule(todayStr)
+        val dbTomorrowRecord = telemetryStore?.getLatestEnforcedSchedule(tomorrowStr)
+        val state = reconcileStateForDay(
+            state = rawState,
+            todayStr = todayStr,
+            tomorrowStr = tomorrowStr,
+            dbTodayRecord = dbTodayRecord,
+            dbTomorrowRecord = dbTomorrowRecord
+        )
+        if (state != rawState) {
+            stateStore.saveState(state)
+        }
+
         val cfg = scheduler.config
         val currentSignature = "${cfg.targetHeatingTempC}_${cfg.targetOperationHoursPerDay}_${effectiveHolisticConfig?.preference?.id}_${effectiveHolisticConfig?.buildingLossKwPerK}_${effectiveHolisticConfig?.targetDailyRuntimeHours}_${effectiveHolisticConfig?.dailyBudgetEuro}_${cfg.dailyBudgetEuro}"
         val settingsChanged = state.lastAppliedSettingsSignature != currentSignature
 
-        // If a manual adjustment was previously detected on the heat pump, do not try to bring it back unless user explicitly forces push!
-        if (state.manualAdjustmentDetected && !forcePush) {
+        // If a manual adjustment was previously detected on the heat pump, pause background runs until resolved in foreground
+        if (state.manualAdjustmentDetected && !forcePush && !interactiveChallengeCheck) {
             val hint = state.manualAdjustmentHint ?: "manual adjustment detected, no further change"
             logs.add("[$nowIso] $hint (Auto-sync paused to preserve manual edits on the heat pump).")
             return HourlyCheckResult(
@@ -165,61 +346,80 @@ class AutoScheduleDaemon(
             )
         }
 
-        // A calculated schedule is typically applied once when day-ahead spot market prices publish.
-        // Once applied for today or tomorrow, do not automatically overwrite in the background unless forcePush is requested.
-        val todayAlreadyApplied = !forcePush && (state.lastSyncedTodayDate == todayStr || state.lastSyncedTomorrowDate == todayStr)
-        val needsTodaySync = forcePush || !todayAlreadyApplied
+        // Strict Background Rule: once per day on Day-Ahead publish (>= 12:00 CET) + missed-day catch-up.
+        // Database is primary source of truth for already-realized schedules, with ScheduleSyncState fallback for upgrades.
+        val todayAlreadyAppliedInStore = (dbTodayRecord != null) || (state.lastSyncedTodayDate == todayStr || state.lastSyncedTomorrowDate == todayStr)
+        val tomorrowAlreadyAppliedInStore = (dbTomorrowRecord != null) || (state.lastSyncedTomorrowDate == tomorrowStr)
+
+        val todayAlreadyApplied = !forcePush && !interactiveChallengeCheck && todayAlreadyAppliedInStore
+        val needsTodaySync = forcePush || interactiveChallengeCheck || !todayAlreadyApplied
 
         val isDynamic = spotClient.tariffConfig.pricingModel == de.breast.spot.TariffPricingModel.DYNAMIC_SPOT
         val tomorrowPricesReady = !isDynamic || now.hour >= DAY_AHEAD_RELEASE_START_HOUR
-        val tomorrowAlreadyApplied = !forcePush && (state.lastSyncedTomorrowDate == tomorrowStr)
-        val needsTomorrowSync = forcePush || (tomorrowPricesReady && !tomorrowAlreadyApplied)
+        val tomorrowAlreadyApplied = !forcePush && !interactiveChallengeCheck && tomorrowAlreadyAppliedInStore
+        val needsTomorrowSync = (forcePush || interactiveChallengeCheck || tomorrowPricesReady) && !tomorrowAlreadyApplied
 
         val todayDayCode = SwitchProgramScheduler.toBoschDayOfWeek(today.dayOfWeek)
+        val tomorrowDayCode = SwitchProgramScheduler.toBoschDayOfWeek(tomorrow.dayOfWeek)
         val currentMinuteOfDay = now.hour * 60 + now.minute
 
-        // Midday Lock Protection:
-        // Once midday arrives (>= 12:00 CET), today's schedule is locked.
-        // Spot day-ahead prices for tomorrow publish between 12:00 and 15:00 CET;
-        // updating tomorrow's schedule must NEVER modify or recalculate today's running schedule.
+        // Midday Lock & Half-Runtime Protection
         val isMiddayLocked = SwitchProgramScheduler.isMiddayLocked(now.hour)
-        val existingTodayWindowsFromState = if (state.lastSyncedTomorrowDate == todayStr) {
-            SwitchProgramScheduler.parseWindowsFromSummary(state.tomorrowWindowSummary)
-        } else if (state.lastSyncedTodayDate == todayStr) {
-            SwitchProgramScheduler.parseWindowsFromSummary(state.todayWindowSummary)
-        } else {
-            emptyList()
+        val existingTodayWindowsFromState = when {
+            dbTodayRecord != null -> listOf(
+                TimeWindow(
+                    startMinutes = dbTodayRecord.startMinute,
+                    endMinutes = dbTodayRecord.endMinute,
+                    date = dbTodayRecord.targetDate,
+                    dayOfWeekCode = dbTodayRecord.dayOfWeekCode
+                )
+            )
+            state.lastSyncedTomorrowDate == todayStr -> SwitchProgramScheduler.parseWindowsFromSummary(state.tomorrowWindowSummary)
+            state.lastSyncedTodayDate == todayStr -> SwitchProgramScheduler.parseWindowsFromSummary(state.todayWindowSummary)
+            else -> state.appliedScheduleSignatures[todayDayCode]?.let { sig ->
+                val endMin = extractEndMinuteFromSignature(sig)
+                val startMin = sig.split(";").firstOrNull()?.substringBefore(":")?.toIntOrNull()
+                if (startMin != null && endMin != null && endMin > startMin) {
+                    listOf(TimeWindow(startMin, endMin, todayStr, todayDayCode))
+                } else emptyList()
+            }.orEmpty()
         }
         val isTodayHalfRunReached = SwitchProgramScheduler.isHalfRunTimeReached(
             windows = existingTodayWindowsFromState,
             currentMinuteOfDay = currentMinuteOfDay
         )
         val isTodayLocked = isMiddayLocked || isTodayHalfRunReached
-        val effectiveNeedsTodaySync = if (isTodayLocked) {
-            val winDesc = existingTodayWindowsFromState.firstOrNull()?.formatWindow()
-            val winNote = winDesc?.let { " ($it)" } ?: ""
-            val reason = if (isMiddayLocked) {
-                "Midday Lock active (>= 12:00 CET, current hour=${now.hour})"
-            } else {
-                "Half of runtime reached (${currentMinuteOfDay / 60}:${String.format("%02d", currentMinuteOfDay % 60)})"
+        val todayExplicitlyApproved = todayStr in approvedChallengeDates
+        val effectiveNeedsTodaySync = when {
+            todayExplicitlyApproved -> true
+            interactiveChallengeCheck && !isMiddayLocked -> true
+            isTodayLocked -> {
+                val winDesc = existingTodayWindowsFromState.firstOrNull()?.let { w ->
+                    String.format("%02d:%02d - %02d:%02d (%d min)", w.startMinutes / 60, w.startMinutes % 60, w.endMinutes / 60, w.endMinutes % 60, w.durationMinutes)
+                }
+                val winNote = winDesc?.let { " ($it)" } ?: ""
+                val reason = if (isMiddayLocked) {
+                    "Midday Lock active (>= 12:00 CET, current hour=${now.hour})"
+                } else {
+                    "Half of runtime reached (${currentMinuteOfDay / 60}:${String.format("%02d", currentMinuteOfDay % 60)})"
+                }
+                logs.add(
+                    "[$nowIso] $reason. Today's ($todayStr, $todayDayCode) schedule$winNote is locked and will not be modified. Only updating tomorrow's schedule."
+                )
+                false
             }
-            logs.add(
-                "[$nowIso] $reason. Today's ($todayStr, $todayDayCode) schedule$winNote is locked and will not be modified. Only updating tomorrow's schedule."
-            )
-            false
-        } else {
-            needsTodaySync
+            else -> needsTodaySync
         }
 
-        if (!effectiveNeedsTodaySync && !needsTomorrowSync) {
+        if (!effectiveNeedsTodaySync && !needsTomorrowSync && !interactiveChallengeCheck) {
             val note = state.appliedScheduleNote?.let { " [Noted: $it]" } ?: ""
             logs.add(
-                "[$nowIso] Schedule already applied & noted$note (today=$todayStr, tomorrowSynced=${state.lastSyncedTomorrowDate ?: (if (isDynamic) "pending 12:00" else "ready")})."
+                "[$nowIso] Schedule already applied & noted$note (today=$todayStr, tomorrowSynced=${if (tomorrowAlreadyAppliedInStore) tomorrowStr else (if (isDynamic) "pending 12:00" else "ready")})."
             )
             return HourlyCheckResult(
                 timestampIso = nowIso,
                 checkedSpotApi = false,
-                tomorrowPricesAvailable = state.lastSyncedTomorrowDate == tomorrowStr,
+                tomorrowPricesAvailable = tomorrowAlreadyAppliedInStore,
                 pushedToHeatPump = false,
                 syncedDates = emptyList(),
                 logs = logs
@@ -232,22 +432,27 @@ class AutoScheduleDaemon(
             logs.add("[$nowIso] Composing prices for ${spotClient.tariffConfig.pricingModel.displayName}...")
         }
         val spotSlots = spotClient.fetchDayAheadPrices(today, tomorrow, spotSources)
+        if (spotSlots.isNotEmpty()) {
+            runCatching { onSpotSlotsFetched?.invoke(spotSlots) }
+        }
 
-        val resolvedGatewayId = explicitGatewayId ?: if (!dryRun) {
+        val resolvedGatewayOrNull = explicitGatewayId ?: if (!dryRun) {
             runCatching { pointTClient.getGateways().firstOrNull()?.deviceId }.getOrNull()
         } else {
             "DRY_RUN_GATEWAY"
         }
+        val isDryRunEffective = dryRun || (resolvedGatewayOrNull == null)
+        val gatewayId = resolvedGatewayOrNull ?: "DRY_RUN_GATEWAY"
 
         val store = telemetryStore
-        if (resolvedGatewayId != null && !dryRun && store != null) {
+        if (resolvedGatewayOrNull != null && !isDryRunEffective && store != null) {
             runCatching {
                 val nowSec = now.toInstant().epochSecond
                 val currentSpot = spotSlots.firstOrNull { slot ->
                     nowSec in slot.startEpochSeconds until slot.endEpochSeconds
                 }
                 val snap = pointTClient.getHeatPumpTelemetry(
-                    gatewayId = resolvedGatewayId,
+                    gatewayId = gatewayId,
                     spotPriceGrossCt = currentSpot?.totalGrossCtPerKwh,
                     spotPriceNetCt = currentSpot?.spotNetCtPerKwh
                 )
@@ -262,33 +467,29 @@ class AutoScheduleDaemon(
             }
         }
 
-        // 2. Online Adaptive Power Observer: Learn compressor electrical power from recorded energy / time
+        // 2. Online Adaptive Power Observer: Learn compressor electrical power strictly from completed
+        // yesterday's Bosch eMon energy / Berlin-local runtime (never partial mid-day today, which
+        // previously ping-ponged lastLearnedPowerDate and polluted estimatedPowerKw).
         val currentSettingsStore = settingsStore
-        if (resolvedGatewayId != null && !dryRun && store != null && currentSettingsStore != null) {
+        if (resolvedGatewayOrNull != null && !isDryRunEffective && store != null && currentSettingsStore != null) {
             runCatching {
                 val powerObserver = de.breast.telemetry.AdaptivePowerObserver()
-                val candidateDates = mutableListOf(today.minusDays(1))
-                val nowMinutes = now.hour * 60 + now.minute
-                if (nowMinutes >= 720) { // Afternoon / evening: today's morning heating cycle is completed
-                    candidateDates.add(today)
-                }
-                for (targetLearnDate in candidateDates) {
-                    val powerCalib = powerObserver.performOnlineCalibration(
-                        targetDate = targetLearnDate,
-                        snapshots = store.getRecentSnapshots(limit = 2500),
-                        pointTClient = pointTClient,
-                        gatewayId = resolvedGatewayId,
-                        store = currentSettingsStore,
-                        forceRecalibrate = forcePush
+                val completedYesterday = today.minusDays(1)
+                val powerCalib = powerObserver.performOnlineCalibration(
+                    targetDate = completedYesterday,
+                    snapshots = store.getRecentSnapshots(limit = 2500),
+                    pointTClient = pointTClient,
+                    gatewayId = gatewayId,
+                    store = currentSettingsStore,
+                    forceRecalibrate = forcePush
+                )
+                if (powerCalib != null) {
+                    logs.add("[$nowIso] ${powerCalib.logMessage}")
+                    effectiveHolisticConfig = currentSettingsStore.buildHolisticOptimizationConfig(
+                        liveStartingReturnTempC = liveReturnTempC,
+                        liveOutdoorTempC = liveOutdoorTempC,
+                        liveDhwTankTempC = liveDhwTankTempC
                     )
-                    if (powerCalib != null) {
-                        logs.add("[$nowIso] ${powerCalib.logMessage}")
-                        effectiveHolisticConfig = currentSettingsStore.buildHolisticOptimizationConfig(
-                            liveStartingReturnTempC = liveReturnTempC,
-                            liveOutdoorTempC = liveOutdoorTempC,
-                            liveDhwTankTempC = liveDhwTankTempC
-                        )
-                    }
                 }
             }.onFailure { err ->
                 logs.add("[$nowIso] Adaptive power calibration notice: ${err.message}")
@@ -302,35 +503,51 @@ class AutoScheduleDaemon(
             runCatching { client.fetchHourlyForecast(today, 2) }.getOrDefault(emptyList())
         } ?: emptyList()
 
-        val existingTodayEndMinute = state.todayWindowEndMinute
+        // Resolve yesterday's end minute for inter-day thermal continuity across BOTH today & tomorrow optimizations
+        val yesterdayDate = today.minusDays(1)
+        val yesterdayStr = yesterdayDate.toString()
+        val yesterdayDayCode = SwitchProgramScheduler.toBoschDayOfWeek(yesterdayDate.dayOfWeek)
+        val dbYesterdayRecord = telemetryStore?.getLatestEnforcedSchedule(yesterdayStr)
+        val yesterdayEndMinute = dbYesterdayRecord?.endMinute
+            ?: if (state.lastSyncedTodayDate == yesterdayStr) {
+                state.todayWindowEndMinute ?: state.todayWindowSummary?.let { extractEndMinute(it) }
+            } else {
+                state.appliedScheduleSignatures[yesterdayDayCode]?.let { extractEndMinuteFromSignature(it) }
+            }
+
+        val existingTodayEndMinute = existingTodayWindowsFromState.lastOrNull()?.endMinutes
+            ?: state.todayWindowEndMinute
             ?: if (state.lastSyncedTomorrowDate == todayStr) state.tomorrowWindowEndMinute else null
             ?: state.todayWindowSummary?.let { extractEndMinute(it) }
 
-        val plansToSync = mutableListOf<DailySwitchSchedulePlan>()
-        val todayConfig = effectiveHolisticConfig?.copy(liveStartingReturnTempC = liveReturnTempC)
-        val todayPlan = if (todayComplete && (!isTodayLocked || state.todayWindowSummary == null)) {
+        val todayConfig = effectiveHolisticConfig?.copy(
+            liveStartingReturnTempC = liveReturnTempC,
+            previousDayWindowEndMinute = yesterdayEndMinute
+        )
+        val shouldBuildToday = todayComplete && (
+            todayExplicitlyApproved ||
+                !isTodayLocked ||
+                (interactiveChallengeCheck && !isMiddayLocked) ||
+                state.todayWindowSummary == null
+            )
+        val todayPlan = if (shouldBuildToday) {
             scheduler.buildDailySwitchSchedule(today, spotSlots, weatherForecast, todayConfig)
         } else null
 
-        val effectiveTodayEndMin = if (isTodayLocked) {
-            existingTodayEndMinute
-        } else {
+        val tomorrowPrefEndMin = if (todayExplicitlyApproved || (!isTodayLocked && (!interactiveChallengeCheck || !todayAlreadyAppliedInStore))) {
             todayPlan?.heatingWindows?.lastOrNull()?.endMinutes ?: existingTodayEndMinute
-        }
-
-        if (todayPlan != null && effectiveNeedsTodaySync) {
-            plansToSync.add(todayPlan)
+        } else {
+            existingTodayEndMinute
         }
 
         var tomorrowPlan: DailySwitchSchedulePlan? = null
-        if (tomorrowComplete && (tomorrowPricesReady || forcePush || needsTomorrowSync)) {
+        if (tomorrowComplete && (tomorrowPricesReady || forcePush || needsTomorrowSync || interactiveChallengeCheck)) {
             val tomorrowConfig = effectiveHolisticConfig?.copy(
                 liveStartingReturnTempC = liveReturnTempC,
-                previousDayWindowEndMinute = effectiveTodayEndMin
+                previousDayWindowEndMinute = tomorrowPrefEndMin
             )
             tomorrowPlan = scheduler.buildDailySwitchSchedule(tomorrow, spotSlots, weatherForecast, tomorrowConfig)
             if (tomorrowPlan != null) {
-                plansToSync.add(tomorrowPlan)
                 val priceNote = if (isDynamic) "Tomorrow's ($tomorrowStr) Day-Ahead prices published!" else "Tomorrow's ($tomorrowStr) ${spotClient.tariffConfig.pricingModel.displayName} schedule compiled!"
                 logs.add("[$nowIso] $priceNote Computed holistic schedule window.")
             }
@@ -338,69 +555,154 @@ class AutoScheduleDaemon(
             logs.add("[$nowIso] Tomorrow's ($tomorrowStr) Day-Ahead prices not yet published (12:00-15:00 window). Will retry next hour.")
         }
 
-        val shouldPushNow = forcePush || (effectiveNeedsTodaySync && todayComplete) || (needsTomorrowSync && tomorrowComplete)
-        if (!shouldPushNow || plansToSync.isEmpty()) {
+        if (!dryRun && resolvedGatewayOrNull == null) {
+            logs.add("[$nowIso] Notice: Could not connect to Bosch gateway (SingleKey ID session expired or offline). Evaluated schedule in preview mode.")
+        }
+
+        // Inspect live Bosch HP schedule so we can detect manual adjustments AND compare against DB
+        val liveHpSnapshot = if (!isDryRunEffective) {
+            runCatching { inspectLiveHpSnapshot(gatewayId) }.getOrNull()
+        } else null
+
+        // Reconcile half-runtime lock against live HP if DB/state didn't know about a running HP window
+        val liveTodayWindowsFromHp = liveHpSnapshot?.hcProg?.let { prog ->
+            SwitchProgramScheduler.parseWindowsFromSwitchPoints(prog.switchPoints, todayDayCode, liveHpSnapshot.onSetpoint)
+        }.orEmpty()
+        val effectiveExistingTodayWindows = if (existingTodayWindowsFromState.isNotEmpty()) existingTodayWindowsFromState else liveTodayWindowsFromHp
+        val liveTodayHalfRunReached = SwitchProgramScheduler.isHalfRunTimeReached(effectiveExistingTodayWindows, currentMinuteOfDay)
+
+        val plansToSync = mutableListOf<DailySwitchSchedulePlan>()
+        val pendingChallenges = mutableListOf<ScheduleChallenge>()
+
+        if (interactiveChallengeCheck) {
+            // Check Today (only before midday OR if explicitly approved OR manual HP edit on today)
+            val hpTodaySig = liveHpSnapshot?.signaturesByDay?.get(todayDayCode).orEmpty()
+            val expectedTodaySig = dbTodayRecord?.hcSignature ?: state.appliedScheduleSignatures[todayDayCode]
+            val manualOnToday = liveHpSnapshot != null && expectedTodaySig != null && (
+                (hpTodaySig.isNotBlank() && hpTodaySig != expectedTodaySig) ||
+                    (liveHpSnapshot.operationMode != null && !liveHpSnapshot.operationMode.equals("auto", ignoreCase = true))
+                )
+            if (todayPlan != null && (todayExplicitlyApproved || !isMiddayLocked || manualOnToday)) {
+                val evalToday = evaluateTargetForChallenge(
+                    targetDate = todayStr,
+                    dayOfWeekCode = todayDayCode,
+                    isToday = true,
+                    candidatePlan = todayPlan,
+                    dbRecord = dbTodayRecord,
+                    liveHp = liveHpSnapshot,
+                    expectedSigFromState = expectedTodaySig,
+                    legacySummary = if (state.lastSyncedTomorrowDate == todayStr) state.tomorrowWindowSummary else if (state.lastSyncedTodayDate == todayStr) state.todayWindowSummary else null,
+                    legacyTempC = state.lastAppliedSliderTempC,
+                    existingWindows = effectiveExistingTodayWindows,
+                    isHalfRunReached = liveTodayHalfRunReached,
+                    isMiddayLocked = isMiddayLocked,
+                    currentMinuteOfDay = currentMinuteOfDay,
+                    settingsChanged = settingsChanged,
+                    approvedChallengeDates = approvedChallengeDates,
+                    cfg = cfg,
+                    holisticConfig = effectiveHolisticConfig,
+                    nowIso = nowIso,
+                    logs = logs
+                )
+                evalToday.planToSync?.let { plansToSync.add(it) }
+                evalToday.challenge?.let { pendingChallenges.add(it) }
+            }
+
+            // Check Tomorrow when Day-Ahead / pricing is available
+            if (tomorrowPlan != null) {
+                val expectedTomorrowSig = dbTomorrowRecord?.hcSignature ?: state.appliedScheduleSignatures[tomorrowDayCode]
+                val evalTomorrow = evaluateTargetForChallenge(
+                    targetDate = tomorrowStr,
+                    dayOfWeekCode = tomorrowDayCode,
+                    isToday = false,
+                    candidatePlan = tomorrowPlan,
+                    dbRecord = dbTomorrowRecord,
+                    liveHp = liveHpSnapshot,
+                    expectedSigFromState = expectedTomorrowSig,
+                    legacySummary = if (state.lastSyncedTomorrowDate == tomorrowStr) state.tomorrowWindowSummary else null,
+                    legacyTempC = state.lastAppliedSliderTempC,
+                    existingWindows = emptyList(),
+                    isHalfRunReached = false,
+                    isMiddayLocked = false,
+                    currentMinuteOfDay = currentMinuteOfDay,
+                    settingsChanged = settingsChanged,
+                    approvedChallengeDates = approvedChallengeDates,
+                    cfg = cfg,
+                    holisticConfig = effectiveHolisticConfig,
+                    nowIso = nowIso,
+                    logs = logs
+                )
+                evalTomorrow.planToSync?.let { plansToSync.add(it) }
+                evalTomorrow.challenge?.let { pendingChallenges.add(it) }
+            }
+        } else {
+            // Non-interactive (background cron / direct unit-test calls)
+            if (todayPlan != null && effectiveNeedsTodaySync && (!isTodayHalfRunReached || todayExplicitlyApproved)) {
+                plansToSync.add(todayPlan)
+            }
+            if (tomorrowPlan != null && (forcePush || needsTomorrowSync)) {
+                plansToSync.add(tomorrowPlan)
+            }
+
+            // Background safety: verify HP hasn't been manually modified externally before pushing
+            if (!isDryRunEffective && !forcePush && plansToSync.isNotEmpty() && liveHpSnapshot != null) {
+                val expectedTodaySig = dbTodayRecord?.hcSignature ?: state.appliedScheduleSignatures[todayDayCode]
+                if (!expectedTodaySig.isNullOrBlank()) {
+                    val currentSig = liveHpSnapshot.signaturesByDay[todayDayCode].orEmpty()
+                    val hcMode = liveHpSnapshot.operationMode
+                    var detectionReason = ""
+                    val manualDetected = if (currentSig.isNotBlank() && currentSig != expectedTodaySig) {
+                        detectionReason = "Switch points on heat pump for $todayDayCode differ ($currentSig vs $expectedTodaySig)"
+                        true
+                    } else if (hcMode != null && !hcMode.equals("auto", ignoreCase = true)) {
+                        detectionReason = "Operation mode on heat pump is '$hcMode' (expected 'auto')"
+                        true
+                    } else false
+
+                    if (manualDetected) {
+                        val hint = "manual adjustment detected, no further change"
+                        logs.add("[$nowIso] Manual adjustment detected on heat pump ($detectionReason). Don't try to bring it back: $hint")
+                        stateStore.saveState(
+                            state.copy(
+                                manualAdjustmentDetected = true,
+                                manualAdjustmentHint = hint,
+                                lastRunLog = logs.joinToString("\n")
+                            )
+                        )
+                        return HourlyCheckResult(
+                            timestampIso = nowIso,
+                            checkedSpotApi = true,
+                            tomorrowPricesAvailable = tomorrowComplete,
+                            pushedToHeatPump = false,
+                            syncedDates = emptyList(),
+                            logs = logs
+                        )
+                    }
+                }
+            }
+        }
+
+        val shouldPushNow = plansToSync.isNotEmpty() && (
+            forcePush ||
+                interactiveChallengeCheck ||
+                (effectiveNeedsTodaySync && todayComplete) ||
+                (needsTomorrowSync && tomorrowComplete)
+            )
+        if (!shouldPushNow) {
+            if (pendingChallenges.isNotEmpty()) {
+                logs.add("[$nowIso] Schedule challenger(s) awaiting user confirmation (${pendingChallenges.joinToString { it.targetDate }}).")
+            }
+            // Reconcile state log without touching locked summaries
+            stateStore.saveState(state.copy(lastRunLog = logs.joinToString("\n")))
             return HourlyCheckResult(
                 timestampIso = nowIso,
                 checkedSpotApi = true,
                 tomorrowPricesAvailable = tomorrowComplete,
                 pushedToHeatPump = false,
                 syncedDates = emptyList(),
-                logs = logs
+                logs = logs,
+                pendingChallenges = pendingChallenges
             )
-        }
-
-        val resolvedGatewayOrNull = explicitGatewayId ?: if (!dryRun) {
-            runCatching { pointTClient.getGateways().firstOrNull()?.deviceId }.getOrNull()
-        } else {
-            "DRY_RUN_GATEWAY"
-        }
-        val isDryRunEffective = dryRun || (resolvedGatewayOrNull == null)
-        val gatewayId = resolvedGatewayOrNull ?: "DRY_RUN_GATEWAY"
-        if (!dryRun && resolvedGatewayOrNull == null) {
-            logs.add("[$nowIso] Notice: Could not connect to Bosch gateway (SingleKey ID session expired or offline). Evaluated schedule in preview mode.")
-        }
-
-        // Check if user manually modified schedule on the heat pump controller or official Bosch app (skip if forcePush)
-        if (!isDryRunEffective && !forcePush && state.appliedScheduleSignatures.isNotEmpty()) {
-            val todayDayCode = SwitchProgramScheduler.toBoschDayOfWeek(today.dayOfWeek)
-            val expectedSig = state.appliedScheduleSignatures[todayDayCode]
-            if (expectedSig != null) {
-                var manualDetected = false
-                var detectionReason = ""
-                runCatching {
-                    val hcProgName = pointTClient.getActiveSwitchProgramName(gatewayId, "/heatingCircuits/hc1")
-                    val currentHcProg = pointTClient.getSwitchProgram(gatewayId, "/heatingCircuits/hc1/switchPrograms/$hcProgName")
-                    val currentSig = scheduler.computeDaySignature(currentHcProg?.switchPoints.orEmpty(), todayDayCode)
-                    val hcMode = pointTClient.getResource(gatewayId, "/heatingCircuits/hc1/operationMode")?.value?.toString()?.trim('"', ' ', '\'')
-
-                    if (currentSig.isNotBlank() && currentSig != expectedSig) {
-                        manualDetected = true
-                        detectionReason = "Switch points on heat pump for $todayDayCode differ ($currentSig vs $expectedSig)"
-                    } else if (hcMode != null && !hcMode.equals("auto", ignoreCase = true)) {
-                        manualDetected = true
-                        detectionReason = "Operation mode on heat pump is '$hcMode' (expected 'auto')"
-                    }
-                }
-                if (manualDetected) {
-                    val hint = "manual adjustment detected, no further change"
-                    logs.add("[$nowIso] Manual adjustment detected on heat pump ($detectionReason). Don't try to bring it back: $hint")
-                    val adjustedState = state.copy(
-                        manualAdjustmentDetected = true,
-                        manualAdjustmentHint = hint,
-                        lastRunLog = logs.joinToString("\n")
-                    )
-                    stateStore.saveState(adjustedState)
-                    return HourlyCheckResult(
-                        timestampIso = nowIso,
-                        checkedSpotApi = true,
-                        tomorrowPricesAvailable = tomorrowComplete,
-                        pushedToHeatPump = false,
-                        syncedDates = emptyList(),
-                        logs = logs
-                    )
-                }
-            }
         }
 
         for (plan in plansToSync) {
@@ -421,177 +723,125 @@ class AutoScheduleDaemon(
             dryRun = isDryRunEffective,
             currentMinuteOfDay = currentMinuteOfDay,
             todayDayCode = todayDayCode,
-            forcePush = forcePush
+            forcePush = forcePush,
+            allowOverrideProtectedToday = todayExplicitlyApproved
         )
         logs.addAll(syncResult.logs)
 
         val syncSucceeded = syncResult.isSuccess
+        val syncedPlans = if (syncSucceeded) {
+            plansToSync.filter { it.dayOfWeekCode !in syncResult.protectedDays }
+        } else emptyList()
 
-        fun formatPlanSummary(plan: DailySwitchSchedulePlan): String {
-            val win = plan.sharedWindows.firstOrNull() ?: return "No window scheduled"
-            val sh = win.startMinutes / 60
-            val sm = win.startMinutes % 60
-            val eh = win.endMinutes / 60
-            val em = win.endMinutes % 60
-            val hours = plan.plannedOperationMinutes / 60.0
-            val budgetNote = if (plan.budgetCutMinutes > 0) " (budget-cut -${plan.budgetCutMinutes}m)" else ""
-            val prefTitle = holisticConfig?.preference?.title ?: "Standard Window"
-
-            val isDecoupled = plan.heatingWindows != plan.dhwWindows && plan.dhwWindows.isNotEmpty()
-            val spLines = if (isDecoupled) {
-                val hcLines = plan.heatingSwitchPoints.joinToString("\n") { sp ->
-                    val timeHm = String.format("%02d:%02d", sp.time / 60, sp.time % 60)
-                    val isComfort = sp.setpoint == cfg.heatingOnSetpoint || sp.setpoint.contains("comfort", ignoreCase = true)
-                    val label = if (isComfort) {
-                        "comfort2 @ ${plan.targetHeatingTempC}°C (HEATING ON)"
-                    } else {
-                        "${sp.setpoint} @ 17.0°C (SETBACK)"
-                    }
-                    "    ► $timeHm  $label"
-                }
-                val isSunday = plan.dayOfWeekCode == "Su"
-                val dhwLines = plan.dhwSwitchPoints.joinToString("\n") { sp ->
-                    val timeHm = String.format("%02d:%02d", sp.time / 60, sp.time % 60)
-                    val isOn = sp.setpoint == cfg.dhwOnSetpoint || sp.setpoint.equals("low", ignoreCase = true)
-                    val label = if (isOn) {
-                        if (isSunday) "low @ 42°C (Thermal Disinfection 11:30–13:30, Space Heating Eco)"
-                        else "low @ 42°C (DHW ON)"
-                    } else {
-                        "off (STANDBY)"
-                    }
-                    "    ► $timeHm  $label"
-                }
-                "  ► Space Heating (HC1):\n$hcLines\n  ► Hot Water (DHW1):\n$dhwLines"
-            } else {
-                plan.heatingSwitchPoints.joinToString("\n") { sp ->
-                    val timeHm = String.format("%02d:%02d", sp.time / 60, sp.time % 60)
-                    val isComfort = sp.setpoint == cfg.heatingOnSetpoint || sp.setpoint.contains("comfort", ignoreCase = true)
-                    val label = if (isComfort) {
-                        "comfort2 @ ${plan.targetHeatingTempC}°C (HEATING ON)  •  DHW low @ 42°C"
-                    } else {
-                        "${sp.setpoint} @ 17.0°C (SETBACK)  •  DHW off"
-                    }
-                    "  ► $timeHm  $label"
-                }
+        // Record every realized schedule into SQLite (deduplicated inside TelemetryStore)
+        if (syncSucceeded && store != null) {
+            for (plan in syncedPlans) {
+                val summary = formatPlanSummary(plan, cfg, effectiveHolisticConfig)
+                val record = toEnforcedScheduleRecord(
+                    plan = plan,
+                    summary = summary,
+                    nowIso = nowIso,
+                    prefId = effectiveHolisticConfig?.preference?.id ?: "balanced"
+                )
+                runCatching { store.recordEnforcedSchedule(record) }
             }
-
-            val costInfo = if (plan.estimatedDailyTotalCostEuro > plan.estimatedDailyCostEuro + 0.02) {
-                String.format(
-                    java.util.Locale.US,
-                    "Est. %.2f € win (%.2f € 24h)",
-                    plan.estimatedDailyCostEuro,
-                    plan.estimatedDailyTotalCostEuro
-                )
-            } else {
-                String.format(java.util.Locale.US, "Est. %.2f €", plan.estimatedDailyCostEuro)
-            }
-
-            val modInfo = if (plan.estimatedDhwElectricityKwh > 0.05) {
-                val chKwh = kotlin.math.max(0.0, plan.estimatedElectricityKwh - plan.estimatedDhwElectricityKwh)
-                String.format(
-                    java.util.Locale.US,
-                    " (%.1f kWh win: %.1f CH + %.1f DHW • %.1f kWh 24h @ ~%.0f%% mod)",
-                    plan.estimatedElectricityKwh,
-                    chKwh,
-                    plan.estimatedDhwElectricityKwh,
-                    plan.estimatedDailyTotalElectricityKwh,
-                    plan.estimatedModulationPct
-                )
-            } else if (plan.estimatedDailyTotalElectricityKwh > plan.estimatedElectricityKwh + 0.05) {
-                String.format(
-                    java.util.Locale.US,
-                    " (%.1f kWh win • %.1f kWh 24h @ ~%.0f%% mod)",
-                    plan.estimatedElectricityKwh,
-                    plan.estimatedDailyTotalElectricityKwh,
-                    plan.estimatedModulationPct
-                )
-            } else if (plan.estimatedElectricityKwh > 0.0) {
-                String.format(java.util.Locale.US, " (%.1f kWh @ ~%.0f%% mod)", plan.estimatedElectricityKwh, plan.estimatedModulationPct)
-            } else ""
-
-            return String.format(
-                "%02d:%02d – %02d:%02d  (%.1f h%s)  •  %s\nAvg %.1f ct/kWh gross  •  %s%s  •  Target %.1f °C\nTranslated Switch Points:\n%s",
-                sh, sm, eh, em, hours, budgetNote, prefTitle,
-                win.averageGrossCtPerKwh,
-                costInfo,
-                modInfo,
-                plan.targetHeatingTempC,
-                spLines
-            )
         }
 
-        val effectiveTodayPlan = todayPlan ?: plansToSync.firstOrNull { it.date == todayStr }
-        val effectiveTomorrowPlan = tomorrowPlan ?: plansToSync.firstOrNull { it.date == tomorrowStr }
+        val effectiveTodayPlan = syncedPlans.firstOrNull { it.date == todayStr }
+        val effectiveTomorrowPlan = syncedPlans.firstOrNull { it.date == tomorrowStr }
 
         val updatedSignatures = if (syncSucceeded) {
-            state.appliedScheduleSignatures + syncResult.appliedHcSignatures
+            state.appliedScheduleSignatures +
+                syncResult.appliedHcSignatures +
+                syncResult.protectedDays.mapNotNull { day -> syncResult.liveHcSignatureByDay[day]?.let { day to it } }
         } else {
             state.appliedScheduleSignatures
         }
 
-        val appliedNote = if (syncSucceeded) {
-            "Applied schedule on $nowIso: " + plansToSync.joinToString(" | ") { p ->
+        val appliedNote = if (syncSucceeded && syncedPlans.isNotEmpty()) {
+            "Applied schedule on $nowIso: " + syncedPlans.joinToString(" | ") { p ->
                 "${p.date} (${p.dayOfWeekCode}): Target=${p.targetHeatingTempC}°C, Window=${p.sharedWindows.joinToString { it.formatWindow() }}"
             }
         } else {
             state.appliedScheduleNote
         }
 
-        val effectiveTodaySummary = if (isTodayLocked) {
-            if (state.lastSyncedTomorrowDate == todayStr) {
-                state.tomorrowWindowSummary ?: state.todayWindowSummary
-            } else {
-                state.todayWindowSummary ?: effectiveTodayPlan?.let { formatPlanSummary(it) }
-            }
-        } else {
-            effectiveTodayPlan?.let { formatPlanSummary(it) }
-                ?: if (state.lastSyncedTomorrowDate == todayStr) state.tomorrowWindowSummary
-                else state.todayWindowSummary
+        // Heal today's UI summary if live HP switch points drifted from cached todayWindowSummary (e.g., after the 07:59 bug or rollback)
+        val protectedTodayFallbackSummary = if (effectiveTodayPlan == null && liveTodayWindowsFromHp.isNotEmpty()) {
+            val win = liveTodayWindowsFromHp.first()
+            val expectedLiveStr = String.format("%02d:%02d", win.startMinutes / 60, win.startMinutes % 60)
+            if (state.todayWindowSummary == null || !state.todayWindowSummary.startsWith(expectedLiveStr)) {
+                dbTodayRecord?.summaryText
+                    ?: if (state.lastSyncedTomorrowDate == todayStr) state.tomorrowWindowSummary else {
+                        String.format(
+                            "%02d:%02d – %02d:%02d  (%.1f h)  •  Active on Heat Pump\nTarget %.1f °C",
+                            win.startMinutes / 60, win.startMinutes % 60,
+                            win.endMinutes / 60, win.endMinutes % 60,
+                            win.durationMinutes / 60.0,
+                            liveHpSnapshot?.comfortTempC ?: state.lastAppliedSliderTempC ?: cfg.targetHeatingTempC
+                        )
+                    }
+            } else null
+        } else null
+
+        val effectiveTodaySummary = when {
+            effectiveTodayPlan != null -> formatPlanSummary(effectiveTodayPlan, cfg, effectiveHolisticConfig)
+            protectedTodayFallbackSummary != null -> protectedTodayFallbackSummary
+            state.lastSyncedTomorrowDate == todayStr -> state.tomorrowWindowSummary ?: state.todayWindowSummary
+            else -> state.todayWindowSummary
         }
 
-        val effectiveTodayPhysics = if (isTodayLocked) {
-            if (state.lastSyncedTomorrowDate == todayStr) {
-                state.tomorrowPhysicsBreakdown ?: state.todayPhysicsBreakdown
-            } else {
-                state.todayPhysicsBreakdown ?: effectiveTodayPlan?.physicsBreakdown
-            }
-        } else {
-            effectiveTodayPlan?.physicsBreakdown
-                ?: if (state.lastSyncedTomorrowDate == todayStr) state.tomorrowPhysicsBreakdown
-                else state.todayPhysicsBreakdown
+        val effectiveTodayPhysics = when {
+            effectiveTodayPlan != null -> effectiveTodayPlan.physicsBreakdown
+            state.lastSyncedTomorrowDate == todayStr -> state.tomorrowPhysicsBreakdown ?: state.todayPhysicsBreakdown
+            else -> state.todayPhysicsBreakdown
         }
 
-        val effectiveTodayDate = if (isTodayLocked) {
-            if (state.lastSyncedTomorrowDate == todayStr) todayStr
-            else state.lastSyncedTodayDate ?: (if (effectiveTodayPlan != null && syncSucceeded) todayStr else null)
-        } else {
-            if (effectiveTodayPlan != null && syncSucceeded) todayStr
-            else if (state.lastSyncedTomorrowDate == todayStr) todayStr
-            else state.lastSyncedTodayDate
+        val effectiveTodayDate = when {
+            effectiveTodayPlan != null -> todayStr
+            state.lastSyncedTomorrowDate == todayStr -> todayStr
+            syncResult.protectedDays.contains(todayDayCode) -> todayStr
+            else -> state.lastSyncedTodayDate
         }
 
-        val effectiveAppliedSliderTemp = if (isTodayLocked && state.lastAppliedSliderTempC != null) {
+        val effectiveTodayEndMin = when {
+            effectiveTodayPlan != null -> effectiveTodayPlan.heatingWindows.lastOrNull()?.endMinutes
+            syncResult.protectedDays.contains(todayDayCode) && liveTodayWindowsFromHp.isNotEmpty() -> liveTodayWindowsFromHp.last().endMinutes
+            state.lastSyncedTomorrowDate == todayStr -> state.tomorrowWindowEndMinute ?: state.todayWindowEndMinute
+            else -> state.todayWindowEndMinute
+        }
+
+        val todayWasProtectedOrKept = effectiveTodayPlan == null && isTodayLocked
+        val effectiveAppliedSliderTemp = if (todayWasProtectedOrKept && state.lastAppliedSliderTempC != null) {
             state.lastAppliedSliderTempC
+        } else if (syncedPlans.isNotEmpty()) {
+            cfg.targetHeatingTempC
         } else {
-            if (syncSucceeded) cfg.targetHeatingTempC else state.lastAppliedSliderTempC
+            state.lastAppliedSliderTempC
         }
-        val effectiveAppliedHours = if (isTodayLocked && state.lastAppliedOperationHours != null) {
+        val effectiveAppliedHours = if (todayWasProtectedOrKept && state.lastAppliedOperationHours != null) {
             state.lastAppliedOperationHours
+        } else if (syncedPlans.isNotEmpty()) {
+            cfg.targetOperationHoursPerDay
         } else {
-            if (syncSucceeded) cfg.targetOperationHoursPerDay else state.lastAppliedOperationHours
+            state.lastAppliedOperationHours
         }
-        val effectiveAppliedBudget = if (isTodayLocked && state.lastAppliedBudgetEuro != null) {
+        val effectiveAppliedBudget = if (todayWasProtectedOrKept && state.lastAppliedBudgetEuro != null) {
             state.lastAppliedBudgetEuro
+        } else if (syncedPlans.isNotEmpty()) {
+            cfg.dailyBudgetEuro
         } else {
-            if (syncSucceeded) cfg.dailyBudgetEuro else state.lastAppliedBudgetEuro
+            state.lastAppliedBudgetEuro
         }
-        val effectiveAppliedPreferenceId = if (isTodayLocked && state.appliedPreferenceId != null) {
+        val effectiveAppliedPreferenceId = if (todayWasProtectedOrKept && state.appliedPreferenceId != null) {
             state.appliedPreferenceId
+        } else if (syncedPlans.isNotEmpty()) {
+            effectiveHolisticConfig?.preference?.id ?: state.appliedPreferenceId
         } else {
-            holisticConfig?.preference?.id ?: state.appliedPreferenceId
+            state.appliedPreferenceId
         }
 
-        val effectiveTomorrowSummary = effectiveTomorrowPlan?.let { formatPlanSummary(it) }
+        val effectiveTomorrowSummary = effectiveTomorrowPlan?.let { formatPlanSummary(it, cfg, effectiveHolisticConfig) }
             ?: if (state.lastSyncedTomorrowDate == tomorrowStr) state.tomorrowWindowSummary
             else null
 
@@ -599,7 +849,7 @@ class AutoScheduleDaemon(
             ?: if (state.lastSyncedTomorrowDate == tomorrowStr) state.tomorrowPhysicsBreakdown
             else null
 
-        val effectiveTomorrowDate = if (effectiveTomorrowPlan != null && syncSucceeded && (tomorrowPricesReady || forcePush) && tomorrowComplete) {
+        val effectiveTomorrowDate = if (effectiveTomorrowPlan != null) {
             tomorrowStr
         } else if (state.lastSyncedTomorrowDate == tomorrowStr) {
             tomorrowStr
@@ -611,13 +861,16 @@ class AutoScheduleDaemon(
             ?: if (state.lastSyncedTomorrowDate == tomorrowStr) state.tomorrowWindowEndMinute
             else null
 
+        val keepManualFlag = state.manualAdjustmentDetected &&
+            pendingChallenges.any { it.currentSource == CurrentScheduleSource.MANUAL_OVERRIDE }
+
         val newState = ScheduleSyncState(
             lastSyncedTodayDate = effectiveTodayDate,
             lastSyncedTomorrowDate = effectiveTomorrowDate,
             lastAppliedSliderTempC = effectiveAppliedSliderTemp,
             lastAppliedOperationHours = effectiveAppliedHours,
             lastAppliedBudgetEuro = effectiveAppliedBudget,
-            lastSyncTimestampIso = nowIso,
+            lastSyncTimestampIso = if (syncedPlans.isNotEmpty()) nowIso else state.lastSyncTimestampIso,
             todayWindowSummary = effectiveTodaySummary,
             tomorrowWindowSummary = effectiveTomorrowSummary,
             todayPhysicsBreakdown = effectiveTodayPhysics,
@@ -627,9 +880,9 @@ class AutoScheduleDaemon(
             lastRunLog = logs.joinToString("\n"),
             appliedScheduleSignatures = updatedSignatures,
             appliedScheduleNote = appliedNote,
-            manualAdjustmentDetected = false,
-            manualAdjustmentHint = null,
-            lastAppliedSettingsSignature = currentSignature,
+            manualAdjustmentDetected = keepManualFlag,
+            manualAdjustmentHint = if (keepManualFlag) state.manualAdjustmentHint else null,
+            lastAppliedSettingsSignature = if (syncedPlans.isNotEmpty() && !todayWasProtectedOrKept) currentSignature else state.lastAppliedSettingsSignature,
             appliedPreferenceId = effectiveAppliedPreferenceId
         )
         stateStore.saveState(newState)
@@ -638,9 +891,310 @@ class AutoScheduleDaemon(
             timestampIso = nowIso,
             checkedSpotApi = true,
             tomorrowPricesAvailable = tomorrowComplete,
-            pushedToHeatPump = syncSucceeded,
-            syncedDates = if (syncSucceeded) plansToSync.map { it.date } else emptyList(),
-            logs = logs
+            pushedToHeatPump = syncedPlans.isNotEmpty(),
+            syncedDates = syncedPlans.map { it.date },
+            logs = logs,
+            pendingChallenges = pendingChallenges
+        )
+    }
+
+    private suspend fun inspectLiveHpSnapshot(gatewayId: String): LiveHpSnapshot {
+        val hcProgName = pointTClient.getActiveSwitchProgramName(gatewayId, "/heatingCircuits/hc1")
+        val existingHcProg = pointTClient.getSwitchProgram(gatewayId, "/heatingCircuits/hc1/switchPrograms/$hcProgName")
+        val (onSetpoint, offSetpoint) = scheduler.detectOnAndOffSetpoints(
+            existingPoints = existingHcProg?.switchPoints.orEmpty(),
+            defaultOn = scheduler.config.heatingOnSetpoint,
+            defaultOff = scheduler.config.heatingOffSetpoint
+        )
+        val hcMode = pointTClient.getResource(gatewayId, "/heatingCircuits/hc1/operationMode")
+            ?.value?.toString()?.trim('"', ' ', '\'')
+        val comfortTemp = pointTClient.getResource(gatewayId, "/heatingCircuits/hc1/temperatureLevels/$onSetpoint")
+            ?.value?.toString()?.toDoubleOrNull()
+        val sigByDay = listOf("Mo", "Tu", "We", "Th", "Fr", "Sa", "Su")
+            .map { d -> d to scheduler.computeDaySignature(existingHcProg?.switchPoints.orEmpty(), d) }
+            .filter { it.second.isNotBlank() }
+            .toMap()
+        return LiveHpSnapshot(
+            hcProg = existingHcProg,
+            onSetpoint = onSetpoint,
+            offSetpoint = offSetpoint,
+            operationMode = hcMode,
+            comfortTempC = comfortTemp,
+            signaturesByDay = sigByDay
+        )
+    }
+
+    private suspend fun evaluateTargetForChallenge(
+        targetDate: String,
+        dayOfWeekCode: String,
+        isToday: Boolean,
+        candidatePlan: DailySwitchSchedulePlan,
+        dbRecord: EnforcedScheduleRecord?,
+        liveHp: LiveHpSnapshot?,
+        expectedSigFromState: String?,
+        legacySummary: String?,
+        legacyTempC: Double?,
+        existingWindows: List<TimeWindow>,
+        isHalfRunReached: Boolean,
+        isMiddayLocked: Boolean,
+        currentMinuteOfDay: Int,
+        settingsChanged: Boolean,
+        approvedChallengeDates: Set<String>,
+        cfg: SwitchScheduleConfig,
+        holisticConfig: HolisticOptimizationConfig?,
+        nowIso: String,
+        logs: MutableList<String>
+    ): TargetEvaluationResult {
+        val challengerSig = scheduler.computeDaySignature(candidatePlan.heatingSwitchPoints, dayOfWeekCode)
+        val liveHpSig = liveHp?.signaturesByDay?.get(dayOfWeekCode).orEmpty()
+        val expectedSig = dbRecord?.hcSignature ?: expectedSigFromState
+        val isManualOnHp = liveHp != null && !expectedSig.isNullOrBlank() && (
+            (liveHpSig.isNotBlank() && liveHpSig != expectedSig) ||
+                (liveHp.operationMode != null && !liveHp.operationMode.equals("auto", ignoreCase = true))
+            )
+
+        val hasRealizedBreast = dbRecord != null || (!legacySummary.isNullOrBlank() && expectedSigFromState != null)
+        val hasExisting = hasRealizedBreast || isManualOnHp
+
+        // Case 1: Fresh day (e.g., Day-Ahead prices just published) -> auto-enforce directly!
+        if (!hasExisting) {
+            return TargetEvaluationResult(planToSync = candidatePlan)
+        }
+
+        // Case 2: Determine active baseline properties (Manual Bosch Edit vs Enforced DB Record vs Legacy State)
+        val currentSource = when {
+            isManualOnHp -> CurrentScheduleSource.MANUAL_OVERRIDE
+            dbRecord != null -> CurrentScheduleSource.BREAST_DB
+            else -> CurrentScheduleSource.LEGACY_HP
+        }
+        val activeHpWindows = liveHp?.hcProg?.let {
+            SwitchProgramScheduler.parseWindowsFromSwitchPoints(it.switchPoints, dayOfWeekCode, liveHp.onSetpoint)
+        }.orEmpty()
+        val baselineWindows = when {
+            isManualOnHp && activeHpWindows.isNotEmpty() -> activeHpWindows
+            dbRecord != null -> listOf(TimeWindow(dbRecord.startMinute, dbRecord.endMinute, dbRecord.targetDate, dbRecord.dayOfWeekCode))
+            existingWindows.isNotEmpty() -> existingWindows
+            activeHpWindows.isNotEmpty() -> activeHpWindows
+            else -> SwitchProgramScheduler.parseWindowsFromSummary(legacySummary)
+        }
+        val currentStartMin = baselineWindows.firstOrNull()?.startMinutes
+        val currentEndMin = baselineWindows.lastOrNull()?.endMinutes
+        val currentSig = when {
+            isManualOnHp -> liveHpSig.ifBlank { "manual(${liveHp?.operationMode ?: "?"})" }
+            dbRecord != null -> dbRecord.hcSignature
+            liveHpSig.isNotBlank() -> liveHpSig
+            else -> expectedSigFromState.orEmpty()
+        }
+        val currentTempC = when {
+            isManualOnHp -> liveHp?.comfortTempC ?: dbRecord?.targetTempC ?: legacyTempC
+            dbRecord != null -> dbRecord.targetTempC
+            else -> liveHp?.comfortTempC ?: legacyTempC
+        }
+
+        val matchesPlan = !isManualOnHp &&
+            challengerSig == currentSig &&
+            (currentTempC == null || kotlin.math.abs(candidatePlan.targetHeatingTempC - currentTempC) < 0.05)
+
+        if (matchesPlan) {
+            // Already realized! Seed DB record if migrating from legacy prefs.
+            val store = telemetryStore
+            if (dbRecord == null && store != null) {
+                val summary = formatPlanSummary(candidatePlan, cfg, holisticConfig)
+                runCatching {
+                    store.recordEnforcedSchedule(
+                        toEnforcedScheduleRecord(candidatePlan, summary, nowIso, holisticConfig?.preference?.id ?: "balanced")
+                    )
+                }
+            }
+            logs.add("[$nowIso] $targetDate ($dayOfWeekCode): Schedule already matches DB & heat pump ($challengerSig @ ${candidatePlan.targetHeatingTempC}°C).")
+            return TargetEvaluationResult()
+        }
+
+        if (targetDate in approvedChallengeDates) {
+            logs.add("[$nowIso] User confirmed switching $targetDate ($dayOfWeekCode) to new challenger ($challengerSig @ ${candidatePlan.targetHeatingTempC}°C).")
+            return TargetEvaluationResult(planToSync = candidatePlan)
+        }
+
+        val totalMinutes = if (currentStartMin != null && currentEndMin != null && currentEndMin > currentStartMin) {
+            currentEndMin - currentStartMin
+        } else 0
+        val elapsedMinutes = if (isToday && totalMinutes > 0 && currentStartMin != null) {
+            (currentMinuteOfDay - currentStartMin).coerceIn(0, totalMinutes)
+        } else 0
+
+        val tempChanged = currentTempC != null && kotlin.math.abs(candidatePlan.targetHeatingTempC - currentTempC) >= 0.05
+        val reason = when {
+            currentSource == CurrentScheduleSource.MANUAL_OVERRIDE ->
+                if (liveHp?.operationMode != null && !liveHp.operationMode.equals("auto", ignoreCase = true)) {
+                    "Manual heat pump override (mode=${liveHp.operationMode})"
+                } else {
+                    "Manual adjustment detected on Bosch heat pump"
+                }
+            settingsChanged || tempChanged -> "App settings / target temperature updated"
+            isHalfRunReached -> "Weather/calibration shifted while running schedule >50% elapsed"
+            else -> "Updated weather forecast or adaptive calibration"
+        }
+
+        val challengerSummary = formatPlanSummary(candidatePlan, cfg, holisticConfig)
+        return TargetEvaluationResult(
+            challenge = ScheduleChallenge(
+                targetDate = targetDate,
+                dayOfWeekCode = dayOfWeekCode,
+                isToday = isToday,
+                currentSource = currentSource,
+                currentStartMinute = currentStartMin,
+                currentEndMinute = currentEndMin,
+                currentTempC = currentTempC,
+                currentHcSignature = currentSig,
+                currentSummary = dbRecord?.summaryText ?: legacySummary,
+                currentEstCostEuro = dbRecord?.estWindowCostEuro,
+                currentDailyCostEuro = dbRecord?.estDailyCostEuro,
+                currentAvgGrossCt = dbRecord?.avgGrossCtPerKwh,
+                currentElectricityKwh = dbRecord?.estElectricityKwh,
+                currentOutdoorTempC = dbRecord?.estOutdoorTempC,
+                currentCop = dbRecord?.estCop,
+                isHalfRunTimeReached = isHalfRunReached,
+                isMiddayLocked = isMiddayLocked,
+                elapsedRuntimeMinutes = elapsedMinutes,
+                totalCurrentMinutes = totalMinutes,
+                challengerPlan = candidatePlan,
+                challengerSummary = challengerSummary,
+                changeReason = reason
+            )
+        )
+    }
+
+    private fun toEnforcedScheduleRecord(
+        plan: DailySwitchSchedulePlan,
+        summary: String,
+        nowIso: String,
+        prefId: String
+    ): EnforcedScheduleRecord {
+        val firstWin = plan.sharedWindows.firstOrNull()
+        val lastWin = plan.sharedWindows.lastOrNull()
+        val startMin = firstWin?.startMinutes ?: 0
+        val endMin = lastWin?.endMinutes ?: 0
+        return EnforcedScheduleRecord(
+            targetDate = plan.date,
+            dayOfWeekCode = plan.dayOfWeekCode,
+            hcSignature = scheduler.computeDaySignature(plan.heatingSwitchPoints, plan.dayOfWeekCode),
+            dhwSignature = scheduler.computeDaySignature(plan.dhwSwitchPoints, plan.dayOfWeekCode),
+            startMinute = startMin,
+            endMinute = endMin,
+            durationMinutes = plan.plannedOperationMinutes,
+            targetTempC = plan.targetHeatingTempC,
+            avgGrossCtPerKwh = firstWin?.averageGrossCtPerKwh ?: 0.0,
+            avgSpotNetCtPerKwh = firstWin?.averageSpotNetCtPerKwh ?: 0.0,
+            estWindowCostEuro = plan.estimatedDailyCostEuro,
+            estDailyCostEuro = plan.estimatedDailyTotalCostEuro,
+            estElectricityKwh = plan.estimatedElectricityKwh,
+            estAveragePowerKw = plan.estimatedAveragePowerKw,
+            estModulationPct = plan.estimatedModulationPct,
+            estOutdoorTempC = plan.estimatedAvgOutdoorTempC,
+            estCop = plan.estimatedCop,
+            preferenceId = prefId,
+            enforcedAtIso = nowIso,
+            status = EnforcedScheduleRecord.STATUS_ENFORCED,
+            summaryText = summary,
+            physicsBreakdown = plan.physicsBreakdown
+        )
+    }
+
+    private fun formatPlanSummary(
+        plan: DailySwitchSchedulePlan,
+        cfg: SwitchScheduleConfig,
+        holisticConfig: HolisticOptimizationConfig?
+    ): String {
+        val win = plan.sharedWindows.firstOrNull() ?: return "No window scheduled"
+        val sh = win.startMinutes / 60
+        val sm = win.startMinutes % 60
+        val eh = win.endMinutes / 60
+        val em = win.endMinutes % 60
+        val hours = plan.plannedOperationMinutes / 60.0
+        val budgetNote = if (plan.budgetCutMinutes > 0) " (budget-cut -${plan.budgetCutMinutes}m)" else ""
+        val prefTitle = holisticConfig?.preference?.title ?: "Standard Window"
+
+        val isDecoupled = plan.heatingWindows != plan.dhwWindows && plan.dhwWindows.isNotEmpty()
+        val spLines = if (isDecoupled) {
+            val hcLines = plan.heatingSwitchPoints.joinToString("\n") { sp ->
+                val timeHm = String.format("%02d:%02d", sp.time / 60, sp.time % 60)
+                val isComfort = sp.setpoint == cfg.heatingOnSetpoint || sp.setpoint.contains("comfort", ignoreCase = true)
+                val label = if (isComfort) {
+                    "comfort2 @ ${plan.targetHeatingTempC}°C (HEATING ON)"
+                } else {
+                    "${sp.setpoint} @ 17.0°C (SETBACK)"
+                }
+                "    ► $timeHm  $label"
+            }
+            val isSunday = plan.dayOfWeekCode == "Su"
+            val dhwLines = plan.dhwSwitchPoints.joinToString("\n") { sp ->
+                val timeHm = String.format("%02d:%02d", sp.time / 60, sp.time % 60)
+                val isOn = sp.setpoint == cfg.dhwOnSetpoint || sp.setpoint.equals("low", ignoreCase = true)
+                val label = if (isOn) {
+                    if (isSunday) "low @ 42°C (Thermal Disinfection 11:30–13:30, Space Heating Eco)"
+                    else "low @ 42°C (DHW ON)"
+                } else {
+                    "off (STANDBY)"
+                }
+                "    ► $timeHm  $label"
+            }
+            "  ► Space Heating (HC1):\n$hcLines\n  ► Hot Water (DHW1):\n$dhwLines"
+        } else {
+            plan.heatingSwitchPoints.joinToString("\n") { sp ->
+                val timeHm = String.format("%02d:%02d", sp.time / 60, sp.time % 60)
+                val isComfort = sp.setpoint == cfg.heatingOnSetpoint || sp.setpoint.contains("comfort", ignoreCase = true)
+                val label = if (isComfort) {
+                    "comfort2 @ ${plan.targetHeatingTempC}°C (HEATING ON)  •  DHW low @ 42°C"
+                } else {
+                    "${sp.setpoint} @ 17.0°C (SETBACK)  •  DHW off"
+                }
+                "  ► $timeHm  $label"
+            }
+        }
+
+        val costInfo = if (plan.estimatedDailyTotalCostEuro > plan.estimatedDailyCostEuro + 0.02) {
+            String.format(
+                java.util.Locale.US,
+                "Est. %.2f € win (%.2f € 24h)",
+                plan.estimatedDailyCostEuro,
+                plan.estimatedDailyTotalCostEuro
+            )
+        } else {
+            String.format(java.util.Locale.US, "Est. %.2f €", plan.estimatedDailyCostEuro)
+        }
+
+        val modInfo = if (plan.estimatedDhwElectricityKwh > 0.05) {
+            val chKwh = plan.estimatedElectricityKwh
+            val winTotalKwh = chKwh + plan.estimatedDhwElectricityKwh
+            String.format(
+                java.util.Locale.US,
+                " (%.1f kWh: %.1f CH + %.1f DHW • %.1f kWh 24h @ ~%.0f%% mod)",
+                winTotalKwh,
+                chKwh,
+                plan.estimatedDhwElectricityKwh,
+                plan.estimatedDailyTotalElectricityKwh,
+                plan.estimatedModulationPct
+            )
+        } else if (plan.estimatedDailyTotalElectricityKwh > plan.estimatedElectricityKwh + 0.05) {
+            String.format(
+                java.util.Locale.US,
+                " (%.1f kWh win • %.1f kWh 24h @ ~%.0f%% mod)",
+                plan.estimatedElectricityKwh,
+                plan.estimatedDailyTotalElectricityKwh,
+                plan.estimatedModulationPct
+            )
+        } else if (plan.estimatedElectricityKwh > 0.0) {
+            String.format(java.util.Locale.US, " (%.1f kWh @ ~%.0f%% mod)", plan.estimatedElectricityKwh, plan.estimatedModulationPct)
+        } else ""
+
+        return String.format(
+            "%02d:%02d – %02d:%02d  (%.1f h%s)  •  %s\nAvg %.1f ct/kWh gross  •  %s%s  •  Target %.1f °C\nTranslated Switch Points:\n%s",
+            sh, sm, eh, em, hours, budgetNote, prefTitle,
+            win.averageGrossCtPerKwh,
+            costInfo,
+            modInfo,
+            plan.targetHeatingTempC,
+            spLines
         )
     }
 
@@ -701,7 +1255,9 @@ class SpotScheduleJobService : JobService() {
             } else {
                 null
             }
-            val recentSnap = telemetryStore?.getRecentSnapshots(limit = 1)?.lastOrNull()
+            val recentSnaps = telemetryStore?.getRecentSnapshots(limit = 24).orEmpty()
+            val recentSnap = recentSnaps.lastOrNull()
+            val cleanScreedReturnC = HeatPumpTelemetrySnapshot.extractCleanScreedReturnTempC(recentSnaps)
             val outdoorTempC = recentSnap?.outdoorTempC
             val scheduler = SwitchProgramScheduler(settingsStore.buildScheduleConfig(averageOutdoorTempC = outdoorTempC))
 
@@ -712,7 +1268,7 @@ class SpotScheduleJobService : JobService() {
             )
             val holisticConfig = if (settingsStore.holisticOptimizationEnabled) {
                 settingsStore.buildHolisticOptimizationConfig(
-                    liveStartingReturnTempC = recentSnap?.returnTempC,
+                    liveStartingReturnTempC = cleanScreedReturnC,
                     liveOutdoorTempC = recentSnap?.outdoorTempC,
                     liveDhwTankTempC = recentSnap?.dhwTempC
                 )
@@ -720,6 +1276,7 @@ class SpotScheduleJobService : JobService() {
                 null
             }
 
+            val spotCache = AndroidPrefsSpotCache(applicationContext)
             // 1. Proactively validate/refresh SingleKey ID token so we detect credential expiry immediately
             val daemon = AutoScheduleDaemon(
                 spotClient = spotClient,
@@ -731,7 +1288,8 @@ class SpotScheduleJobService : JobService() {
                 spotSources = settingsStore.getOrderedSpotSources(),
                 weatherClient = weatherClient,
                 holisticConfig = holisticConfig,
-                settingsStore = settingsStore
+                settingsStore = settingsStore,
+                onSpotSlotsFetched = { slots -> spotCache.saveSlots(slots) }
             )
 
             val success = runCatching {
@@ -929,7 +1487,26 @@ class ScheduleAlarmReceiver : BroadcastReceiver() {
                         val telemetryStore = SqliteTelemetryStore(context)
 
                         val gw = pointTClient.getGateways().firstOrNull() ?: return@launch
-                        val snap = pointTClient.getHeatPumpTelemetry(gatewayId = gw.deviceId)
+                        val nowEpochSec = System.currentTimeMillis() / 1000L
+                        val spotCache = AndroidPrefsSpotCache(context)
+                        var currentSpot = spotCache.findSlotForEpoch(nowEpochSec)
+                        if (currentSpot == null) {
+                            // Cache miss (e.g. first tick after upgrade/midnight): seed cache once
+                            val todayLocal = ZonedDateTime.now(SpotPriceClient.BERLIN_ZONE).toLocalDate()
+                            val fetched = runCatching {
+                                SpotPriceClient(httpClient, settings.buildTariffConfig())
+                                    .fetchDayAheadPrices(todayLocal, todayLocal.plusDays(1), settings.getOrderedSpotSources())
+                            }.getOrDefault(emptyList())
+                            if (fetched.isNotEmpty()) {
+                                spotCache.saveSlots(fetched, nowEpochSec)
+                                currentSpot = spotCache.findSlotForEpoch(nowEpochSec)
+                            }
+                        }
+                        val snap = pointTClient.getHeatPumpTelemetry(
+                            gatewayId = gw.deviceId,
+                            spotPriceGrossCt = currentSpot?.totalGrossCtPerKwh,
+                            spotPriceNetCt = currentSpot?.spotNetCtPerKwh
+                        )
                         telemetryStore.recordSnapshot(snap)
                     }
                 }
