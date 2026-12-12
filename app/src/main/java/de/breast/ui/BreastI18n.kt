@@ -305,6 +305,23 @@ data class DisinfectionStrings(
     val nuanceDisinfectionBudgetFormat: String
 )
 
+data class SetbackSliderStrings(
+    val setbackTargetLabel: String,
+    val setbackTargetDesc: String,
+    val setbackPushedToastFormat: String,
+    val setbackSyncedFromHpFormat: String
+)
+
+data class EheaterSettingsStrings(
+    val sectionTitle: String,
+    val sectionDesc: String,
+    val enabledSwitchLabel: String,
+    val bivalenceLabel: String,
+    val powerCapLabel: String,
+    val powerCapOffLabel: String,
+    val delayKMinLabel: String
+)
+
 object BreastI18n {
     private val EN = AppStrings(
         appTitle = "BREAST Heatpump",
@@ -366,7 +383,7 @@ object BreastI18n {
         comfortTitle = "Comfort & Runtime Controls",
         comfortSubtitle = "Adjust target room comfort temperature and daily operating duration",
         heatingTargetLabel = "Heating Target Temperature",
-        heatingTargetDesc = "Applies to Space Heating (HC1 comfort2). Setback (17°C) & Warm Water (42°C) remain untouched.",
+        heatingTargetDesc = "Applies to Space Heating (HC1 comfort2). Warm Water (42°C) remains untouched.",
         runtimeTargetLabel = "Target Daily Runtime",
         budgetTitle = "Daily Budget & Heat Pump Power",
         budgetSubtitle = "Economic constraints and electrical power consumption for cost calculation",
@@ -611,7 +628,7 @@ object BreastI18n {
         comfortTitle = "Komfort- & Laufzeitsteuerung",
         comfortSubtitle = "Ziel-Raumtemperatur und tägliche Betriebszeit einstellen",
         heatingTargetLabel = "Ziel-Heiztemperatur",
-        heatingTargetDesc = "Gilt für Raumheizung (HC1 comfort2). Absenkung (17°C) & Warmwasser (42°C) bleiben unberührt.",
+        heatingTargetDesc = "Gilt für Raumheizung (HC1 comfort2). Warmwasser (42°C) bleibt unberührt.",
         runtimeTargetLabel = "Tägliche Ziel-Laufzeit",
         budgetTitle = "Tagesbudget & Wärmepumpenleistung",
         budgetSubtitle = "Wirtschaftliche Obergrenzen und Leistungsaufnahme zur Kostenberechnung",
@@ -856,7 +873,7 @@ object BreastI18n {
         comfortTitle = "目标温度与运行时长控制",
         comfortSubtitle = "调节室内舒适温度及每日目标运行时长",
         heatingTargetLabel = "采暖目标温度",
-        heatingTargetDesc = "应用于空间采暖 (HC1 comfort2)。夜间回落 (17°C) 与生活热水 (42°C) 保持不变。",
+        heatingTargetDesc = "应用于空间采暖 (HC1 comfort2)。生活热水 (42°C) 保持不变。",
         runtimeTargetLabel = "每日目标运行时长",
         budgetTitle = "每日预算与设备功率设置",
         budgetSubtitle = "用于成本核算的用电花费上限与功率参数",
@@ -1495,6 +1512,73 @@ object BreastI18n {
             AppLanguage.DE -> CHALLENGE_DE
             AppLanguage.ZH -> CHALLENGE_ZH
             AppLanguage.EN -> CHALLENGE_EN
+        }
+    }
+
+    private val SETBACK_EN = SetbackSliderStrings(
+        setbackTargetLabel = "Setback Temperature (Eco)",
+        setbackTargetDesc = "Applies to Space Heating Setback (HC1 eco). Raising to 19.0–20.0°C in sub-zero weather prevents deep screed cooldown and avoids eHeater ramps.",
+        setbackPushedToastFormat = "Setback (Eco) set to %.1f°C",
+        setbackSyncedFromHpFormat = "Loaded live Setback (Eco) from heat pump: %.1f°C"
+    )
+
+    private val SETBACK_DE = SetbackSliderStrings(
+        setbackTargetLabel = "Absenktemperatur (Eco)",
+        setbackTargetDesc = "Gilt für Absenkung (HC1 eco). 19,0–20,0°C bei Frost verhindert starkes Auskühlen des Estrichs und vermeidet Zuheizer-Spitzen.",
+        setbackPushedToastFormat = "Absenktemperatur (Eco) auf %.1f°C gesetzt",
+        setbackSyncedFromHpFormat = "Aktuelle Absenktemperatur (Eco) von Wärmepumpe übernommen: %.1f°C"
+    )
+
+    private val SETBACK_ZH = SetbackSliderStrings(
+        setbackTargetLabel = "夜间回落温度 (Eco)",
+        setbackTargetDesc = "应用于空间采暖回落 (HC1 eco)。冰点以下调高至 19.0–20.0°C 可防止地暖过度冷却并避免触发电辅热。",
+        setbackPushedToastFormat = "夜间回落温度 (Eco) 已设为 %.1f°C",
+        setbackSyncedFromHpFormat = "已从热泵同步当前回落温度 (Eco)：%.1f°C"
+    )
+
+    fun setbackSliderStringsFor(lang: AppLanguage): SetbackSliderStrings {
+        return when (lang) {
+            AppLanguage.DE -> SETBACK_DE
+            AppLanguage.ZH -> SETBACK_ZH
+            AppLanguage.EN -> SETBACK_EN
+        }
+    }
+
+    private val EHEATER_EN = EheaterSettingsStrings(
+        sectionTitle = "Auxiliary Heater (eHeater / Zuheizer) Guardrails",
+        sectionDesc = "Mirror your physical Bosch HPC 410 Servicemenü ('Zuheizer einstellen') so BREAST's digital twin matches your hardware lockout (not exposed by Bosch K30 cloud API).",
+        enabledSwitchLabel = "Allow Space-Heating eHeater (Zuheizer ausschalten = Nein)",
+        bivalenceLabel = "Bivalence Point (Bivalenzpunkt)",
+        powerCapLabel = "Max Power w/ Compressor",
+        powerCapOffLabel = "0 kW (Locked)",
+        delayKMinLabel = "Activation Delay (Zuheizer verzögert ein)"
+    )
+
+    private val EHEATER_DE = EheaterSettingsStrings(
+        sectionTitle = "Elektrischer Zuheizer (eHeater) Hardware-Limits",
+        sectionDesc = "Spiegelt Ihr Bosch HPC 410 Servicemenü („Zuheizer einstellen“), damit BREASTs Digital-Twin exakt Ihrer Hardware-Sperre entspricht (nicht über K30-Cloud-API auslesbar).",
+        enabledSwitchLabel = "Zuheizer für Heizbetrieb aktiv (Zuheizer ausschalten = Nein)",
+        bivalenceLabel = "Bivalenzpunkt (Außentemp.-Freigabe)",
+        powerCapLabel = "Begrenz. mit Kompressor",
+        powerCapOffLabel = "0 kW (Gesperrt)",
+        delayKMinLabel = "Zuheizer verzögert ein (K·min)"
+    )
+
+    private val EHEATER_ZH = EheaterSettingsStrings(
+        sectionTitle = "电辅热 (eHeater / Zuheizer) 硬件参数镜像",
+        sectionDesc = "同步您博世 HPC 410 工程菜单中的电辅热设置，使 BREAST 物理数字孪生准确匹配硬件锁止阈值（K30 云端 API 未开放此项）。",
+        enabledSwitchLabel = "允许采暖电辅热介入 (Zuheizer ausschalten = Nein)",
+        bivalenceLabel = "双价点室外温度阈值 (Bivalenzpunkt)",
+        powerCapLabel = "压缩机并行时电辅热功率上限",
+        powerCapOffLabel = "0 kW (已锁定)",
+        delayKMinLabel = "电辅热启动延迟积分 (K·min)"
+    )
+
+    fun eheaterSettingsFor(lang: AppLanguage): EheaterSettingsStrings {
+        return when (lang) {
+            AppLanguage.DE -> EHEATER_DE
+            AppLanguage.ZH -> EHEATER_ZH
+            AppLanguage.EN -> EHEATER_EN
         }
     }
 

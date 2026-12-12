@@ -6,7 +6,7 @@
 
 *Languages / Sprachen / 语言: **English** | [Deutsch](README_DE.md) | [中文](README_ZH.md)*
 
-[![Build Status](https://img.shields.io/badge/Build-Passing%20(110%2F110%20tests)-brightgreen.svg)]()
+[![Build Status](https://img.shields.io/badge/Build-Passing%20(124%2F124%20tests)-brightgreen.svg)]()
 [![Platform](https://img.shields.io/badge/Platform-Android%2014%2B%20%28API%2026%E2%80%9335%29-blue.svg)]()
 [![Dev Environment](https://img.shields.io/badge/Dev%20Environment-Bosch%20Compress%207400i%20AW-orange.svg)]()
 [![Dev Gateway](https://img.shields.io/badge/Dev%20Gateway-Bosch%20Connect--Key%20K30%20RF-purple.svg)]()
@@ -29,7 +29,7 @@ The app interfaces directly with Bosch's **PointT Cloud API** (`pointt-api.bosch
 * **Thermodynamic Heat Pump COP Model (`CopThermodynamicModel`):** Models Carnot lift scaling with outdoor ambient temperature:
   $$\text{COP}(t) = \eta_C \cdot \frac{T_{\text{supply}}(t) + 273.15}{T_{\text{supply}}(t) - T_{\text{out}}(t)}$$
   Favoring warmer afternoon outdoor temperatures when thermodynamic efficiency peaks.
-* **Closed-Loop Control Digital Twin (`ControlUnitSimulator`):** Reproduces the exact state machine of the Bosch HPC 410 / Rego control unit, including return temperature cut-in hysteresis ($-1.2\text{ K}$) and cut-out ($+0.5\text{ K}$), concrete screed thermal differential ODE, and standby consumption.
+* **Closed-Loop Control Digital Twin (`ControlUnitSimulator`):** Reproduces the exact state machine of the Bosch HPC 410 / Rego control unit, including comfort and setback (`eco`) return temperature hysteresis ($-1.2\text{ K}$ cut-in / $+0.5\text{ K}$ cut-out), part-load setback cruising, concrete screed thermal differential ODE, and standby consumption.
 * **Non-Negative Runtime Corridors ($+0.0\text{ h}$ Firm Floor):** The user's Target Daily Runtime slider acts as a firm, non-contracting floor across all modes, preventing mild-weather optimizer collapse while permitting one-sided daytime solar expansion.
 * **Proportional Runtime Expansion & Scheduler Quantizer Harmonization:** Eliminates arbitrary static hour caps by scaling allowable extra runtime dynamically as a function of dialed target hours ($T_{\text{set}}$):
   $$\Delta H_{\text{quantized}} = \text{round}\left(\frac{T_{\text{set}} \times r_{\text{expansion}}}{Q}\right) \times Q$$
@@ -77,7 +77,7 @@ The app interfaces directly with Bosch's **PointT Cloud API** (`pointt-api.bosch
 * **Empirical Building Heat Loss Derivation & Online Learning (`SetbackHeatLossEstimator` & `AdaptiveThermalObserver`):**
   * **Continuous Online Return Temperature Learning (`AdaptiveThermalObserver`):** Continually monitors return temperature cooldown during night setback, performing online EMA updates of building loss ($H_{\text{bld}}$) and cooling rate ($\kappa$) filtered by strict $R^2 \ge 0.65$ thresholds. Dynamically informs `BuildingEnergyBalanceModel` of live screed reheat deficits.
   * **Strict NOAA Astronomical Nocturnal Filter:** Restricts cooldown samples strictly to $\ge 2\text{ hours}$ after sunset until sunrise, eliminating daytime solar insolation and exterior envelope thermal storage transients. Seamlessly bridges nocturnal blocks across calendar midnight (e.g. 19:00 to 04:15 next morning).
-  * **Setback Mode Verification:** Confirms the heat pump is strictly operating in setback/eco mode ($T_{\text{setpoint}} \le 18.5^\circ\text{C}$ or $T_{\text{setpoint}} \le T_{\text{comfort}} - 2.0\text{ K}$, compressor OFF, modulation $0\%$, heating and DHW idle, hydraulic loop equalized $\le 1.5\text{ K}$). Immediately cuts off when comfort heating resumes (e.g. at 04:15 CET).
+  * **Strict 0% Compressor & Post-Cycle Settling Filter:** Requires explicitly reported `modulation == 0%` (rejecting missing/`null` modulation), heating and DHW idle, setback setpoint ($T_{\text{setpoint}} \le 20.0^\circ\text{C}$ or $T_{\text{setpoint}} \le T_{\text{comfort}} - 1.0\text{ K}$), and hydraulic loop equalization ($\le 1.5\text{ K}$). Whenever the compressor ran within the prior 60 minutes (e.g. evening setback-maintenance pulses at `eco = 19.5°C`), trims the initial 30-minute post-compressor hydraulic settling transient and requires $\ge 2.0\text{ h}$ of uninterrupted passive decay after trimming.
   * **2R2C Dynamic Participating Thermal Capacity:** Distinguishes active floor screed buffer discharge ($T_{\text{return}} \ge T_{\text{comfort}} + 1.0\text{ K} \implies C_{\text{eff}} = C_{\text{screed}} \approx 4.8\text{ kWh/K}$) from coupled whole-building equilibrium decay ($T_{\text{return}} \le T_{\text{comfort}} \implies C_{\text{eff}} = C_{\text{screed}} + C_{\text{indoor}} \approx 13.3\text{ kWh/K}$) with smooth continuous interpolation $\alpha \in [0.0, 1.0]$.
   * **Continuous Least-Squares Linear Regression:** Computes slope and $R^2$ across all $N$ block samples, ensuring robust signal tracking without point-to-point end-point noise ($R^2 \ge 0.70$, cooling rate $\ge 0.04\text{ K/h}$).
   * **Multi-Night $R^2 \times \text{Duration}$ Weighted Averaging:** Aggregates valid nocturnal periods across multiple days into an accurate, resilient building heat loss rating ($W/K$), rendered with local CET timestamps.
@@ -162,8 +162,10 @@ beautiful-heisenberg/
 ├── docs/
 │   ├── ARCHITECTURE.md                      # Comprehensive technical architecture ([DE](ARCHITECTURE_DE.md), [ZH](ARCHITECTURE_ZH.md))
 │   ├── HEAT_PUMP_OPTIMIZATION_PLAN.md       # Holistic optimization system v2.0 specification & physical rationale
+│   ├── HPC410_KNOWLEDGE_BASE.md             # Bosch HPC 410 & Compress 7400i AW manual technical reference
 │   ├── POSTMORTEM.md                        # Reverse engineering discoveries & root causes
-│   └── PROJECT_STATUS.md                    # Current feature matrix and roadmap status
+│   ├── PROJECT_STATUS.md                    # Current feature matrix and roadmap status
+│   └── TESTS.md                             # Complete catalog of all 124 automated unit tests
 ├── scripts/
 │   ├── analysis/                            # Offline inspection of telemetry DBs & PointT recordings
 │   ├── simulation/                          # Optimizer simulations & ad-hoc regression scripts
@@ -186,7 +188,7 @@ beautiful-heisenberg/
 * **Android Gradle Plugin:** `9.3.3`
 * **Kotlin:** `2.2.10`
 * **Target SDK:** Android 35 (`compileSdk = 35`, `minSdk = 26`)
-* **Unit Tests:** **76 / 76 Passing**
+* **Unit Tests:** **124 / 124 Passing** (see [docs/TESTS.md](docs/TESTS.md))
 
 ### Running Unit Tests Locally
 Run unit tests from the project root:

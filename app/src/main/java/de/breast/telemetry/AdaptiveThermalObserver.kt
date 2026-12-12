@@ -36,7 +36,7 @@ class AdaptiveThermalObserver(
     val indoorCapacityKwhPerK: Double = 8.5,
     val learningRateEma: Double = 0.15,
     val minRSquared: Double = 0.65,
-    val minDurationHours: Double = 1.5,
+    val minDurationHours: Double = 2.0,
     val latitude: Double = 52.5200,
     val longitude: Double = 13.4050
 ) {

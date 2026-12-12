@@ -91,6 +91,7 @@ enum class OptimizationPreference(
 
 data class HolisticOptimizationConfig(
     val targetHeatingTempC: Double = 21.5,
+    val setbackTempC: Double = 17.0,
     val targetDailyRuntimeHours: Double = 6.0,
     val estimatedPowerKw: Double = 0.92,
     val ratedMaxElecPowerKw: Double = 1.84,
@@ -115,6 +116,7 @@ data class HolisticOptimizationConfig(
     val maxSwitchPointsPerDay: Int = 2,
     val timeRasterMinutes: Int = 15,
     val durationQuantizerHours: Double = 0.5, // Harmonizes extra duration to discrete scheduler steps (default 0.5h = 30 min)
+    val autoSubZeroRuntimeExpansionEnabled: Boolean = true,
     val heatingOnSetpoint: String = "comfort2",
     val heatingOffSetpoint: String = "eco",
     val dhwOnSetpoint: String = "low",
@@ -139,11 +141,15 @@ data class HolisticOptimizationConfig(
     val decoupleDhwScheduleEnabled: Boolean = false,
     val maxAllowedInterDayOffHours: Double = 16.0,
     val previousDayWindowEndMinute: Int? = null,
-    val dhwTargetDurationMinutes: Int = 105,
+    val dhwTargetDurationMinutes: Int = 150,
     val dhwStandingLossRateKPerHour: Double = 0.29,
-    val dhwCoilWarmupLagHours: Double = 0.40,
+    val dhwCoilWarmupLagHours: Double = 1.25, // Empirically calibrated ~75 min coil/lower-tank warmup before upper TW1 lifts
     val dhwActiveLiftRateKPerHour: Double = 5.2,
-    val dhwComfortTargetTempC: Double = 48.5
+    val dhwComfortTargetTempC: Double = 48.5,
+    val eheaterEnabled: Boolean = true,
+    val eheaterBivalenceTempC: Double = 0.0,
+    val eheaterMaxPowerWithCompKw: Double = 3.0,
+    val eheaterDelayKMin: Int = 300
 )
 
 data class ScoredRasterSlot(
@@ -183,9 +189,20 @@ private data class WindowEvalResult(
     val avgPowerKw: Double,
     val modulationPct: Double,
     val dhwElectricityKwh: Double = 0.0,
-    val dhwCostEuro: Double = 0.0
+    val dhwCostEuro: Double = 0.0,
+    val setbackHeatingElectricityKwh: Double = 0.0,
+    val setbackHeatingCostEuro: Double = 0.0,
+    val setbackStandbyElectricityKwh: Double = 0.0,
+    val setbackStandbyCostEuro: Double = 0.0,
+    val setbackActiveMinutes: Int = 0,
+    val eheaterElectricityKwh: Double = 0.0,
+    val eheaterCostEuro: Double = 0.0,
+    val eheaterMinutes: Int = 0
 ) {
-    val euroCost: Double get() = dailyCostEuro
+    // Controllable scheduled cost (window + DHW + standby) used by the dailyBudgetEuro duration cutter;
+    // autonomous hardware setback (eco) heating is reported in dailyCostEuro / dailyElectricityKwh
+    // but cannot be eliminated by truncating the scheduled comfort window.
+    val euroCost: Double get() = kotlin.math.max(0.0, dailyCostEuro - setbackHeatingCostEuro)
     val electricityKwh: Double get() = windowElectricityKwh
 }
 
@@ -333,7 +350,7 @@ class HolisticScheduleOptimizer(
                 cutOutHysteresisK = 0.5,
                 heatingCurveSlope = 0.65,
                 comfortRoomTempC = config.targetHeatingTempC,
-                setbackRoomTempC = 17.0,
+                setbackRoomTempC = config.setbackTempC,
                 nominalThermalKw = config.heatPumpNominalThermalKw,
                 circulationPumpKw = config.circulationPumpKw,
                 standbyPowerKw = setbackContinuousPowerKw,
@@ -345,7 +362,11 @@ class HolisticScheduleOptimizer(
                 ratedMaxElecPowerKw = config.ratedMaxElecPowerKw,
                 minElecPowerKw = config.minElecPowerKw,
                 maxElecPowerKw = config.maxElecPowerKw,
-                estimatedElectricalPowerKw = config.estimatedPowerKw
+                estimatedElectricalPowerKw = config.estimatedPowerKw,
+                eheaterEnabled = config.eheaterEnabled && config.eheaterMaxPowerWithCompKw > 0.05,
+                eheaterStagePowerKw = config.eheaterMaxPowerWithCompKw.coerceIn(0.0, 9.0),
+                eheaterMaxOutdoorTempC = config.eheaterBivalenceTempC,
+                eheaterTriggerDelayMinutes = ((config.eheaterDelayKMin / 300.0) * 90.0).roundToInt().coerceIn(30, 300)
             )
         } else null
 
@@ -360,7 +381,7 @@ class HolisticScheduleOptimizer(
                 val currentHour = nowZone.hour + nowZone.minute / 60.0
                 val remainingHours = max(0.0, 24.0 - currentHour)
                 val decayK = remainingHours * config.coolingRateKPerHour * 0.35
-                val setbackFloor = controlSimulator?.estimateTargetReturnTempC(effectiveHourlyTemps.firstOrNull() ?: 8.0, 17.0) ?: 21.0
+                val setbackFloor = controlSimulator?.estimateTargetReturnTempC(effectiveHourlyTemps.firstOrNull() ?: 8.0, config.setbackTempC) ?: 21.0
                 max(setbackFloor, cleanLiveReturnTempC - decayK)
             } else {
                 null
@@ -411,11 +432,43 @@ class HolisticScheduleOptimizer(
         val usableN = scoredSlots.size - 1 // Leave room for explicit 23:45 OFF point
         val minContinuousSlots = (config.minContinuousRunMinutes / rasterMinutes).coerceAtLeast(1)
 
+        val avgDayOutdoorT = if (effectiveHourlyTemps.isNotEmpty()) effectiveHourlyTemps.average() else 8.0
+        val q = config.durationQuantizerHours.coerceAtLeast(0.25)
+
+        // Sub-zero anti-eHeater runtime expansion:
+        // Compressing 24h frost heat loss into a short 8h window forces 100% compressor saturation
+        // and trips Bosch Stage-1 eHeater (COP 1.0). Automatically widen the runtime corridor on true sub-zero days (<= 0.0°C avg).
+        val subZeroCeilBoostH = if (config.autoSubZeroRuntimeExpansionEnabled &&
+            config.preference != OptimizationPreference.BUDGET &&
+            avgDayOutdoorT <= 0.0
+        ) {
+            val rawBoost = when {
+                avgDayOutdoorT <= -3.0 -> 4.0
+                avgDayOutdoorT <= -1.0 -> 3.0
+                else -> 2.0
+            }
+            kotlin.math.ceil(rawBoost / q) * q
+        } else 0.0
+
+        val subZeroFloorLiftH = if (config.autoSubZeroRuntimeExpansionEnabled &&
+            config.preference != OptimizationPreference.BUDGET &&
+            avgDayOutdoorT <= 0.0
+        ) {
+            val rawLift = when {
+                avgDayOutdoorT <= -3.0 -> 3.0
+                avgDayOutdoorT <= -1.0 -> 2.5
+                else -> 2.0
+            }
+            val quantized = kotlin.math.ceil(rawLift / q) * q
+            val maxSafeFloor = if (isSundayDisinfection) 10.5 else 14.0
+            max(0.0, min(maxSafeFloor, userTargetHours + quantized) - userTargetHours)
+        } else 0.0
+
         // Define the normal duration corridor:
-        // Floor is firmly anchored to user target runtime (+0.0h / non-negative corridor).
-        // Ceiling expands proportionally to user target runtime, harmonized with scheduler quantifier.
-        val baseMinH = userTargetHours
-        val baseMaxH = userTargetHours + extraHours
+        // Floor is anchored to user target runtime (+ sub-zero anti-eHeater lift when <= 0.0°C).
+        // Ceiling expands proportionally to user target runtime + sub-zero frost allowance.
+        val baseMinH = userTargetHours + subZeroFloorLiftH
+        val baseMaxH = (userTargetHours + extraHours + subZeroCeilBoostH).coerceAtMost(18.0).coerceAtLeast(baseMinH)
 
         val normalMinSlots = max(minContinuousSlots, (baseMinH / rasterH).roundToInt()).coerceIn(1, usableN)
         val normalMaxSlots = min(usableN, (baseMaxH / rasterH).roundToInt()).coerceAtLeast(normalMinSlots)
@@ -526,7 +579,7 @@ class HolisticScheduleOptimizer(
                     val candidateInitialReturn = if (projectedMidnightReturn != null) {
                         val hoursPastMidnight = candStartMin / 60.0
                         val decayPastMidnightK = hoursPastMidnight * config.coolingRateKPerHour * 0.35
-                        val setbackFloor = controlSimulator?.estimateTargetReturnTempC(effectiveHourlyTemps.firstOrNull() ?: 8.0, 17.0) ?: 20.5
+                        val setbackFloor = controlSimulator?.estimateTargetReturnTempC(effectiveHourlyTemps.firstOrNull() ?: 8.0, config.setbackTempC) ?: 20.5
                         max(setbackFloor, projectedMidnightReturn - decayPastMidnightK)
                     } else null
 
@@ -552,20 +605,26 @@ class HolisticScheduleOptimizer(
                         continue // exceeds budget
                     }
 
-                    // A. Budget Utility (Evaluates average electricity price per kWh + evening peak arbitrage waste penalty)
-                    val avgDayOutdoorT = if (effectiveHourlyTemps.isNotEmpty()) effectiveHourlyTemps.average() else 8.0
+                    // A. Budget Utility (Evaluates average electricity price per kWh + peak arbitrage waste + COP-1.0 eHeater cost penalty)
                     val frostRiskFactor = if (avgDayOutdoorT <= 4.0) 2.5 else 1.0
                     val avgGrossCtPerKwh = (prefixGross[endIdx] - prefixGross[startIdx]) / on
-                    val wasteHours = max(0.0, deltaH - maxArbitrageBufferHours)
+                    val wasteHours = max(0.0, (durH - baseMinH) - (maxArbitrageBufferHours + subZeroCeilBoostH))
                     val wastePenalty = wasteHours * (config.grossBaseFloorCtPerKwh / 100.0) * 10.0
                     val excessOffHours = if (interDayOffHours != null) max(0.0, interDayOffHours - config.maxAllowedInterDayOffHours) else 0.0
                     val interDayCooldownPenalty = if (excessOffHours > 0.0) (1.2 * frostRiskFactor) * excessOffHours.pow(1.5) else 0.0
                     val frostGapBudgetPenalty = if (excessOffHours > 0.0 && avgDayOutdoorT <= 4.0) excessOffHours * 3.5 else 0.0
                     val disinfectionCollisionPenalty = if (isSundayDisinfection && (candStartMin < tdEndMin && candEndMin > tdStartMin)) 500.0 else 0.0
 
-                    val rawBudget = avgGrossCtPerKwh + wastePenalty + frostGapBudgetPenalty + disinfectionCollisionPenalty
+                    // Real COP-1.0 auxiliary electric heater (eHeater) economic penalty:
+                    // Prices the excess kWh wasted by resistive heating vs compressor COP into ct/kWh-equivalent.
+                    val avgWindowCop = (on.toDouble() / max(1e-4, prefixInvCop[endIdx] - prefixInvCop[startIdx])).coerceIn(1.5, 8.0)
+                    val eheaterWasteEuro = metrics.eheaterCostEuro * (1.0 - 1.0 / avgWindowCop)
+                    val baseChKwh = max(1.0, metrics.windowElectricityKwh - metrics.eheaterElectricityKwh)
+                    val eheaterBudgetPenaltyCt = (eheaterWasteEuro * 100.0) / baseChKwh
 
-                    // B. Efficiency Utility (Carnot specific consumption + cold-restart rebound penalty + longer daytime duration bonus)
+                    val rawBudget = avgGrossCtPerKwh + wastePenalty + frostGapBudgetPenalty + eheaterBudgetPenaltyCt + disinfectionCollisionPenalty
+
+                    // B. Efficiency Utility (Carnot specific consumption + cold-restart rebound + eHeater COP collapse penalty)
                     val effSum = prefixScore[endIdx] - prefixScore[startIdx]
                     val avgEffScore = effSum / on
                     val reboundPenalty = if (deltaH < -0.5) 0.05 * (deltaH * deltaH) else 0.0
@@ -574,7 +633,11 @@ class HolisticScheduleOptimizer(
                         -0.05 * max(0.0, durH - userTargetHours)
                     } else 0.0
                     val frostGapEffPenalty = if (excessOffHours > 0.0 && avgDayOutdoorT <= 4.0) 0.25 * interDayCooldownPenalty else 0.0
-                    val rawEfficiency = avgEffScore + reboundPenalty + longerDurationBonus + frostGapEffPenalty + disinfectionCollisionPenalty
+                    val eheaterEffPenalty = if (metrics.eheaterElectricityKwh > 0.01) {
+                        val eheaterShare = (metrics.eheaterElectricityKwh / max(1.0, metrics.windowElectricityKwh)).coerceIn(0.0, 1.0)
+                        avgEffScore * eheaterShare * 2.5
+                    } else 0.0
+                    val rawEfficiency = avgEffScore + reboundPenalty + longerDurationBonus + frostGapEffPenalty + eheaterEffPenalty + disinfectionCollisionPenalty
 
                     // C. Comfort Utility (Screed diffusion delay ~2.5h + runtime deficit penalty + off-gap cooldown + inter-day cooldown)
                     val emitStart = startIdx + lagSlots
@@ -761,7 +824,7 @@ class HolisticScheduleOptimizer(
 
         // Zero / Negative price extension up to the arbitrage limit (strictly bounded by daily budget if set)
         if (hasZeroPrices) {
-            val maxAllowedSlots = ((userTargetHours + extraHours + maxArbitrageBufferHours) / rasterH).roundToInt().coerceAtLeast(chosenWindow.length)
+            val maxAllowedSlots = ((baseMaxH + maxArbitrageBufferHours) / rasterH).roundToInt().coerceAtLeast(chosenWindow.length)
             while (endIdx < usableN && (endIdx - startIdx) < maxAllowedSlots && scoredSlots[endIdx].spotNetCtPerKwh <= config.zeroPriceThresholdNetCtPerKwh) {
                 val nextMetrics = computeWindowMetrics(
                     startIdx = startIdx,
@@ -888,7 +951,21 @@ class HolisticScheduleOptimizer(
         val offHours = kotlin.math.max(0.0, 24.0 - hours - dhwSlotsOutsideCh * rasterH)
         val setbackElecKwh = kotlin.math.max(0.0, finalMetrics.dailyElectricityKwh - finalMetrics.windowElectricityKwh - finalMetrics.dhwElectricityKwh)
         val setbackCostEuro = kotlin.math.max(0.0, finalMetrics.dailyCostEuro - finalMetrics.windowCostEuro - finalMetrics.dhwCostEuro)
-        val setbackPowerW = if (offHours > 0.05) ((setbackElecKwh / offHours) * 1000.0).roundToInt() else 45
+        val setbackHeatingKwh = finalMetrics.setbackHeatingElectricityKwh
+        val setbackHeatingCostEuro = finalMetrics.setbackHeatingCostEuro
+        val setbackActiveHours = finalMetrics.setbackActiveMinutes / 60.0
+        val setbackStandbyKwh = if (setbackHeatingKwh > 0.01) {
+            kotlin.math.max(0.0, finalMetrics.setbackStandbyElectricityKwh)
+        } else {
+            setbackElecKwh
+        }
+        val setbackStandbyCostEuro = if (setbackHeatingKwh > 0.01) {
+            kotlin.math.max(0.0, finalMetrics.setbackStandbyCostEuro)
+        } else {
+            setbackCostEuro
+        }
+        val setbackStandbyHours = kotlin.math.max(0.0, offHours - setbackActiveHours)
+        val setbackPowerW = if (setbackStandbyHours > 0.05) ((setbackStandbyKwh / setbackStandbyHours) * 1000.0).roundToInt() else 45
 
         val breakdown = buildString {
             appendLine("1. Weather Conditions (DWD ICON Forecast):")
@@ -932,6 +1009,29 @@ class HolisticScheduleOptimizer(
             val disCostEuro = if (disElecKwh > 0.0) disElecKwh * (disPrice / 100.0) else 0.0
 
             appendLine(String.format(java.util.Locale.US, "   • Active Space Heating Window: %.1f kWh (%.1fh CH net @ %.2f kW)", spaceHeatingKwh, chWindowNetHours, finalMetrics.avgPowerKw))
+            val ehGuardStr = if (config.eheaterEnabled && config.eheaterMaxPowerWithCompKw > 0.05) {
+                String.format(
+                    java.util.Locale.US,
+                    "Enabled (Bivalence <= %.0f°C, Cap %.0f kW, Delay %d K·min)",
+                    config.eheaterBivalenceTempC,
+                    config.eheaterMaxPowerWithCompKw,
+                    config.eheaterDelayKMin
+                )
+            } else {
+                "Locked Out (CH eHeater disabled)"
+            }
+            appendLine("   • eHeater Hardware Guardrails: $ehGuardStr")
+            if (finalMetrics.eheaterElectricityKwh > 0.01) {
+                appendLine(
+                    String.format(
+                        java.util.Locale.US,
+                        "   • CH Aux Electric Heater (eHeater, COP 1.0): +%.1f kWh (+%.2f € | %.1fh sub-zero ramp assist)",
+                        finalMetrics.eheaterElectricityKwh,
+                        finalMetrics.eheaterCostEuro,
+                        finalMetrics.eheaterMinutes / 60.0
+                    )
+                )
+            }
             if (dhwElec > 0.0) {
                 val dhwModeTag = if (dedicatedDhwResult != null) dedicatedDhwResult.strategyLabel else "3-way valve inside CH window"
                 appendLine(String.format(java.util.Locale.US, "   • Domestic Hot Water (DHW Model): +%.2f kWh (+%.2f € | %s)", dhwElec, dhwCost, dhwModeTag))
@@ -945,7 +1045,21 @@ class HolisticScheduleOptimizer(
             if (disElecKwh > 0.0) {
                 appendLine(String.format(java.util.Locale.US, "   • Thermal Disinfection (Sunday 12:00 eHeater): +%.1f kWh (+%.2f € @ 12:00 spot rate)", disElecKwh, disCostEuro))
             }
-            appendLine(String.format(java.util.Locale.US, "   • Setback Parasitic & Circulation Draw: %.2f kWh (%.1fh @ %dW)", setbackElecKwh, offHours, setbackPowerW))
+            if (setbackHeatingKwh > 0.05) {
+                appendLine(
+                    String.format(
+                        java.util.Locale.US,
+                        "   • Setback Heating (eco %.1f°C): +%.2f kWh (+%.2f € | %.1fh active cruising)",
+                        config.setbackTempC,
+                        setbackHeatingKwh,
+                        setbackHeatingCostEuro,
+                        setbackActiveHours
+                    )
+                )
+                appendLine(String.format(java.util.Locale.US, "   • Setback Standby & Circulation Draw: %.2f kWh (%.1fh @ %dW)", setbackStandbyKwh, setbackStandbyHours, setbackPowerW))
+            } else {
+                appendLine(String.format(java.util.Locale.US, "   • Setback Parasitic & Circulation Draw: %.2f kWh (%.1fh @ %dW)", setbackElecKwh, offHours, setbackPowerW))
+            }
             appendLine(String.format(java.util.Locale.US, "   • 24-Hour Total Electrical Consumption: %.1f kWh", finalMetrics.dailyElectricityKwh + disElecKwh))
             appendLine()
             appendLine("4. Tariff & Cost:")
@@ -957,7 +1071,12 @@ class HolisticScheduleOptimizer(
             if (disElecKwh > 0.0) {
                 appendLine(String.format(java.util.Locale.US, "   • Thermal Disinfection Cost: +%.2f €", disCostEuro))
             }
-            appendLine(String.format(java.util.Locale.US, "   • Setback Standby & Circulation Cost: %.2f €", setbackCostEuro))
+            if (setbackHeatingKwh > 0.05) {
+                appendLine(String.format(java.util.Locale.US, "   • Setback Heating Cost (eco %.1f°C): +%.2f €", config.setbackTempC, setbackHeatingCostEuro))
+                appendLine(String.format(java.util.Locale.US, "   • Setback Standby & Circulation Cost: %.2f €", setbackStandbyCostEuro))
+            } else {
+                appendLine(String.format(java.util.Locale.US, "   • Setback Standby & Circulation Cost: %.2f €", setbackCostEuro))
+            }
             appendLine(String.format(java.util.Locale.US, "   • 24-Hour Total Electricity Cost: %.2f €", finalMetrics.dailyCostEuro + disCostEuro))
             appendLine()
             appendLine("5. Dynamic Runtime Corridor (Harmonized Quantizer):")
@@ -966,7 +1085,11 @@ class HolisticScheduleOptimizer(
             val quantizerMin = (config.durationQuantizerHours * 60.0).roundToInt()
             appendLine(String.format(java.util.Locale.US, "   • Preference Mode: %s (+%d%% expansion allowance)", config.preference.title, extraPct))
             appendLine(String.format(java.util.Locale.US, "   • Scheduler Quantizer Step: %.2f h (%d min)", config.durationQuantizerHours, quantizerMin))
+            appendLine(String.format(java.util.Locale.US, "   • Setback Temperature (HC1 eco): %.1f°C", config.setbackTempC))
             appendLine(String.format(java.util.Locale.US, "   • Harmonized Extra Corridor Allowance: +%.1f h (Corridor: %.1fh .. %.1fh)", extraHours, baseMinH, baseMaxH))
+            if (subZeroCeilBoostH > 0.0 || subZeroFloorLiftH > 0.0) {
+                appendLine(String.format(java.util.Locale.US, "   • Sub-Zero Anti-eHeater Expansion: +%.1fh floor / +%.1fh ceiling (24h avg %.1f°C <= 0.0°C)", subZeroFloorLiftH, subZeroCeilBoostH, avgDayOutdoorT))
+            }
             appendLine(String.format(java.util.Locale.US, "   • Search Slots Evaluated: %d .. %d raster slots (%d-min raster)", normalMinSlots, normalMaxSlots, rasterMinutes))
             val deltaHPlanned = hours - userTargetHours
             val sign = if (deltaHPlanned >= 0.0) "+" else ""
@@ -1035,6 +1158,9 @@ class HolisticScheduleOptimizer(
             estimatedDailyTotalCostEuro = finalMetrics.dailyCostEuro + disCostEuro,
             estimatedSetbackElectricityKwh = setbackElecKwh,
             estimatedSetbackCostEuro = setbackCostEuro,
+            estimatedSetbackHeatingElectricityKwh = setbackHeatingKwh,
+            estimatedSetbackHeatingCostEuro = setbackHeatingCostEuro,
+            estimatedSetbackActiveMinutes = finalMetrics.setbackActiveMinutes,
             estimatedAveragePowerKw = finalMetrics.avgPowerKw,
             estimatedModulationPct = finalMetrics.modulationPct,
             estimatedDhwElectricityKwh = finalMetrics.dhwElectricityKwh,
@@ -1083,24 +1209,26 @@ class HolisticScheduleOptimizer(
             (1.0 - (4.0 - avgOutdoorTempC) * 0.07).coerceIn(0.55, 1.0)
         } else 1.0
         val effectiveLiftRate = max(1.5, config.dhwActiveLiftRateKPerHour * coldLiftFactor)
-        val effectiveLagH = config.dhwCoilWarmupLagHours + if (isColdFreezing) 0.40 else 0.0
+        val effectiveLagH = config.dhwCoilWarmupLagHours + if (isColdFreezing) 0.25 else 0.0
         val requiredHours = effectiveLagH + (requiredLiftK / effectiveLiftRate)
-        val maxDhwMinutes = if (isColdFreezing || projectedStartTempC < 39.0) 165 else 135
+        val maxDhwMinutes = if (isColdFreezing || projectedStartTempC < 39.0) 195 else 180
         val computedSlots = (requiredHours / rasterH).roundToInt().coerceIn(
-            (90 / rasterMinutes).coerceAtLeast(1),
+            (120 / rasterMinutes).coerceAtLeast(1),
             (maxDhwMinutes / rasterMinutes).coerceAtLeast(1)
         )
         val configuredMinSlots = (config.dhwTargetDurationMinutes / rasterMinutes).coerceIn(
-            (60 / rasterMinutes).coerceAtLeast(1),
-            (150 / rasterMinutes).coerceAtLeast(1)
+            (120 / rasterMinutes).coerceAtLeast(1),
+            (180 / rasterMinutes).coerceAtLeast(1)
         )
         return max(computedSlots, configuredMinSlots) to projectedStartTempC
     }
 
     /**
      * Dedicated Budget + Carnot Efficiency + Standing-Heat-Loss Minimization DHW Optimizer.
-     * Independently evaluates single contiguous charging vs. two-window split recharge across the day
-     * so heat loss is minimized and cost per net delivered kWh_th of hot water is lowest.
+     * Always schedules a single contiguous DHW permission window (150–195 min) so the heat pump clears
+     * the ~75-min coil/lower-tank warmup lag and completes charging to Ausschalttemperatur in one clean
+     * cycle without wasting energy on short split blocks. (HPC 410 terminates DHW automatically once
+     * target tank temperature is reached.)
      */
     private fun optimizeDedicatedDhwSchedule(
         date: LocalDate,
@@ -1135,7 +1263,7 @@ class HolisticScheduleOptimizer(
             prefixEffCost[s + 1] = prefixEffCost[s] + effCost
         }
 
-        // Strategy A: Single contiguous DHW recharge block in [04:00 .. 20:00] (1 coil warm-up lag)
+        // Single contiguous DHW recharge block in [04:00 .. 20:00] (eliminates wasted 60-min split coil warmups)
         val safeLenA = dhwSlotsCount.coerceIn(1, usableN)
         val minSlotA = (240 / rasterMinutes).coerceIn(0, max(0, usableN - safeLenA))
         val maxSlotA = (1200 / rasterMinutes).coerceIn(minSlotA + safeLenA, usableN)
@@ -1148,43 +1276,6 @@ class HolisticScheduleOptimizer(
             if (avgScore < bestScoreA) {
                 bestScoreA = avgScore
                 bestStartA = s
-            }
-        }
-
-        // Strategy B: Two-window split recharge (morning trough [04:30..10:00] + midday/afternoon trough [11:30..18:00])
-        // Keeps peak tank temperature lower (~ -10% standing heat loss) while paying +1 extra 15-min slot for 2nd partial coil lag.
-        var bestStartB1 = -1
-        var bestLenB1 = 0
-        var bestStartB2 = -1
-        var bestLenB2 = 0
-        var bestScoreB = Double.MAX_VALUE
-
-        val len1 = (60 / rasterMinutes).coerceAtLeast(1)
-        val len2 = max(len1, safeLenA - len1 + 1)
-        val minGapSlots = (240 / rasterMinutes).coerceAtLeast(1)
-        val mStart = (270 / rasterMinutes).coerceIn(0, usableN)
-        val mEnd = (600 / rasterMinutes).coerceIn(0, usableN)
-        val aStartMin = (690 / rasterMinutes).coerceIn(0, usableN)
-        val aEnd = (1080 / rasterMinutes).coerceIn(0, usableN)
-
-        if (safeLenA >= 6 && mEnd - mStart >= len1 && aEnd - aStartMin >= len2) {
-            for (s1 in mStart..(mEnd - len1)) {
-                val e1 = s1 + len1
-                val s2Min = max(aStartMin, e1 + minGapSlots)
-                if (s2Min + len2 > aEnd) continue
-                val sum1 = prefixEffCost[e1] - prefixEffCost[s1]
-                for (s2 in s2Min..(aEnd - len2)) {
-                    val e2 = s2 + len2
-                    val sum2 = prefixEffCost[e2] - prefixEffCost[s2]
-                    val scoreB = ((sum1 + sum2) / safeLenA.toDouble()) * 0.90
-                    if (scoreB < bestScoreB) {
-                        bestScoreB = scoreB
-                        bestStartB1 = s1
-                        bestLenB1 = len1
-                        bestStartB2 = s2
-                        bestLenB2 = len2
-                    }
-                }
             }
         }
 
@@ -1214,28 +1305,15 @@ class HolisticScheduleOptimizer(
             )
         }
 
-        return if (bestStartB1 >= 0 && bestStartB2 >= 0 && bestScoreB < bestScoreA) {
-            val w1 = buildDhwTimeWindow(bestStartB1, bestLenB1)
-            val w2 = buildDhwTimeWindow(bestStartB2, bestLenB2)
-            val slotsSet = ((bestStartB1 until bestStartB1 + bestLenB1) + (bestStartB2 until bestStartB2 + bestLenB2)).toSet()
-            DedicatedDhwOptimizationResult(
-                dhwWindows = listOf(w1, w2),
-                dhwSlotIndices = slotsSet,
-                requiredSlots = bestLenB1 + bestLenB2,
-                projectedStartTempC = projectedStartTempC,
-                strategyLabel = "Split 2-Window Budget/Efficiency"
-            )
-        } else {
-            val wA = buildDhwTimeWindow(bestStartA, safeLenA)
-            val slotsSet = (bestStartA until bestStartA + safeLenA).toSet()
-            DedicatedDhwOptimizationResult(
-                dhwWindows = listOf(wA),
-                dhwSlotIndices = slotsSet,
-                requiredSlots = safeLenA,
-                projectedStartTempC = projectedStartTempC,
-                strategyLabel = "Single Contiguous Budget/Efficiency"
-            )
-        }
+        val wA = buildDhwTimeWindow(bestStartA, safeLenA)
+        val slotsSet = (bestStartA until bestStartA + safeLenA).toSet()
+        return DedicatedDhwOptimizationResult(
+            dhwWindows = listOf(wA),
+            dhwSlotIndices = slotsSet,
+            requiredSlots = safeLenA,
+            projectedStartTempC = projectedStartTempC,
+            strategyLabel = "Single Contiguous Budget/Efficiency"
+        )
     }
 
     private fun computeWindowMetrics(
@@ -1279,7 +1357,15 @@ class HolisticScheduleOptimizer(
                     avgPowerKw = sim.averageActivePowerKw,
                     modulationPct = sim.averageModulationPct,
                     dhwElectricityKwh = sim.dhwElectricityKwh,
-                    dhwCostEuro = sim.dhwCostEuro
+                    dhwCostEuro = sim.dhwCostEuro,
+                    setbackHeatingElectricityKwh = sim.setbackHeatingElectricityKwh,
+                    setbackHeatingCostEuro = sim.setbackHeatingCostEuro,
+                    setbackStandbyElectricityKwh = sim.setbackStandbyElectricityKwh,
+                    setbackStandbyCostEuro = sim.setbackStandbyCostEuro,
+                    setbackActiveMinutes = sim.setbackActiveMinutes,
+                    eheaterElectricityKwh = sim.eheaterElectricityKwh,
+                    eheaterCostEuro = sim.eheaterCostEuro,
+                    eheaterMinutes = sim.eheaterMinutes
                 )
             } else {
                 val targetThermalKw = dailyEnergyNeedKwh / durH

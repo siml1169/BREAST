@@ -12,8 +12,8 @@ This document is the deduplicated engineering record of reverse-engineering brea
 
 ### 1.2 PointT SwitchProgram Payload Format (`HTTP 400 / 422`)
 * **Problem:** Writing switch programs to `/heatingCircuits/hc1/switchPrograms/{A|B}` initially failed with `HTTP 400` / `HTTP 422`.
-* **Root Cause:** Legacy KM200 gateways expect a wrapped `{ "switchPoints": [...] }` object, whereas modern **K30 / PointT** gateways (verified via decompiled `com.bosch.tt.dashtt` `@JvmInline value class PutSwitchPoints`) require a **top-level JSON array** `[ {"dayOfWeek": "Mo", "setpoint": "comfort2", "time": 180} ]` and return `HTTP 204 No Content`.
-* **Resolution:** [`PointTApiClient.putSwitchProgramDetailed()`](../app/src/main/java/de/breast/api/PointTApiClient.kt) sends the top-level JSON array first and falls back to the wrapped object format if rejected.
+* **Root Cause:** Legacy KM200 gateways expect a wrapped `{ "switchPoints": [...] }` object, whereas modern **K30 / PointT** gateways (verified via decompiled `com.bosch.tt.dashtt` `@JvmInline value class PutSwitchPoints`) require a **top-level JSON array** `[ {"dayOfWeek": "Mo", "setpoint": "comfort2", "time": 180} ]` and return `HTTP 204 No Content`. Additionally, the Bosch **HPC 410** controller enforces a strict **2 switch points per day (1 contiguous ON/OFF block)** limit on `hc1`.
+* **Resolution:** [`PointTApiClient.putSwitchProgramDetailed()`](../app/src/main/java/de/breast/api/PointTApiClient.kt) sends the top-level JSON array first with fallback to the wrapped format, and `SwitchProgramResource.maxNbOfSwitchPointsPerDay` defaults to `2` across the client and schedulers.
 
 ### 1.3 Hardware Profile, K30 RF Cloud-Only API & `/recordings/` Energy Unlock
 * **Hardware Identified (`/system/info`):** Bosch Compress 7400i AW (`CS7400iAW 9 OR-S`) single-phase 230V inverter heat pump (8A single-phase compressor rating $\approx 1.84\text{ kW}$ @ $100\%$ modulation; AWM 9 indoor unit with 9.0 kW staged `eheater` and 120L `Trennspeicher` buffer), controlled by `HPC410` (FW `73.03`) + `CUHP` (FW `01.20`) via **Connect-Key K30 RF** (FW `15.00.01`).
@@ -105,6 +105,13 @@ This document is the deduplicated engineering record of reverse-engineering brea
 * **Symptom:** `73–80` of `~80` daily snapshots in `telemetry_snapshots` had `spot_gross_ct = NULL`.
 * **Root Cause:** Only `AutoScheduleDaemon.runHourlyCheckCycle()` attached spot prices; `ScheduleAlarmReceiver` (`ACTION_TELEMETRY_TICK`) and `MainActivity` manual/pull-to-refresh polls called `getHeatPumpTelemetry(gatewayId)` without spot context.
 * **Resolution:** Added [`AndroidPrefsSpotCache`](../app/src/main/java/de/breast/auth/AndroidPrefsStores.kt) populated whenever `AutoScheduleDaemon` fetches Day-Ahead slots (with one-time cache-miss seeding in `ScheduleAlarmReceiver`), wiring `spotPriceGrossCt` and `spotPriceNetCt` into all 15-minute background and foreground telemetry polls.
+
+### 4.5 Sub-Zero Pre-Dawn `eHeater` Saturation Trips (`8 kWh` Resistive Burn, Nov 24 & Nov 29 Incidents)
+* **Symptom:** Starting a `+5 K` setback-to-comfort ramp (`17.0°C -> 22.0°C`) during sub-zero pre-dawn frost (`-0.4°C` to `-0.7°C` on Nov 24 `05:01–06:39` and Nov 29 `04:01–06:16`) saturated the compressor at `100%` while evaporator icing cut $\Delta T$ from `4.5 K` to `2.1 K`, tripping the Bosch HPC 410 Stage-1 `eheater` (`+3.0 kW` @ COP 1.0 → **`8 kWh` / `~2.63 €` net waste** on Nov 29) even though the compressor held `34°C` supply at `61–87%` mod once warm.
+* **Root Cause:** `ControlUnitSimulator` capped modulation at `100%` without modeling evaporator icing derating (`-2.0°C..+1.0°C`) or the HPC 410 `Zuheizer` saturation integral, making cheap sub-zero pre-dawn slots appear cheaper than warmer daytime windows (`+1–2°C`, `0 kWh` `eheater`).
+* **Resolution:**
+  1. Added `computeCompressorThermalDerating()` (ambient air density + freezing-fog icing dip centered at `-0.5°C`) and a Bosch HPC 410 Stage-1 `eheater` saturation integral (`>= 95%` mod, `Tout <= 0.0°C`, `>= 90 min` return deficit → `+3.0 kW` @ COP 1.0) to [`ControlUnitSimulator.kt`](../app/src/main/java/de/breast/optimizer/ControlUnitSimulator.kt).
+  2. Priced the real COP-1.0 `eheater` economic waste into `rawBudget` and `rawEfficiency` in [`HolisticScheduleOptimizer.kt`](../app/src/main/java/de/breast/optimizer/HolisticScheduleOptimizer.kt) (while strictly preserving the 2 switch points/day cap) and surfaced predicted CH `eheater` kWh/€ in the Physics & Thermodynamic Audit modal.
 
 ---
 

@@ -140,6 +140,14 @@ class UserSettingsStore(context: Context) : de.breast.telemetry.ThermalParameter
         get() = prefs.getFloat("slider_temp_c", 21.5f).toDouble()
         set(value) = prefs.edit().putFloat("slider_temp_c", value.toFloat()).apply()
 
+    var setbackTempC: Double
+        get() = prefs.getFloat("setback_temp_c", 17.0f).toDouble().coerceIn(15.0, 21.0)
+        set(value) = prefs.edit().putFloat("setback_temp_c", value.coerceIn(15.0, 21.0).toFloat()).apply()
+
+    var setbackTempUserConfigured: Boolean
+        get() = prefs.getBoolean("setback_temp_user_configured", false)
+        set(value) = prefs.edit().putBoolean("setback_temp_user_configured", value).apply()
+
     var targetOperationHours: Double
         get() = prefs.getFloat("target_operation_hours", 6.0f).toDouble()
         set(value) = prefs.edit().putFloat("target_operation_hours", value.toFloat()).apply()
@@ -509,6 +517,22 @@ class UserSettingsStore(context: Context) : de.breast.telemetry.ThermalParameter
         get() = prefs.getBoolean("decouple_dhw_schedule_enabled", true)
         set(value) = prefs.edit().putBoolean("decouple_dhw_schedule_enabled", value).apply()
 
+    var eheaterEnabled: Boolean
+        get() = prefs.getBoolean("eheater_ch_enabled", true)
+        set(value) = prefs.edit().putBoolean("eheater_ch_enabled", value).apply()
+
+    var eheaterBivalenceTempC: Double
+        get() = prefs.getFloat("eheater_bivalence_temp_c", 0.0f).toDouble().coerceIn(-15.0, 5.0)
+        set(value) = prefs.edit().putFloat("eheater_bivalence_temp_c", value.coerceIn(-15.0, 5.0).toFloat()).apply()
+
+    var eheaterMaxPowerWithCompKw: Double
+        get() = prefs.getFloat("eheater_max_power_comp_kw", 3.0f).toDouble().coerceIn(0.0, 9.0)
+        set(value) = prefs.edit().putFloat("eheater_max_power_comp_kw", value.coerceIn(0.0, 9.0).toFloat()).apply()
+
+    var eheaterDelayKMin: Int
+        get() = prefs.getInt("eheater_delay_k_min", 300).coerceIn(100, 1000)
+        set(value) = prefs.edit().putInt("eheater_delay_k_min", value.coerceIn(100, 1000)).apply()
+
     fun buildHolisticOptimizationConfig(
         targetHeatingTempC: Double = sliderTempC,
         liveStartingReturnTempC: Double? = null,
@@ -517,6 +541,7 @@ class UserSettingsStore(context: Context) : de.breast.telemetry.ThermalParameter
     ): HolisticOptimizationConfig {
         return HolisticOptimizationConfig(
             targetHeatingTempC = targetHeatingTempC,
+            setbackTempC = setbackTempC,
             targetDailyRuntimeHours = targetOperationHours,
             estimatedPowerKw = estimatedPowerKw,
             parasiticBaselinePowerKw = parasiticBaselinePowerWatts / 1000.0,
@@ -540,7 +565,11 @@ class UserSettingsStore(context: Context) : de.breast.telemetry.ThermalParameter
             thermalDisinfectionEnabled = thermalDisinfectionEnabled,
             thermalDisinfectionWeeklyDay = thermalDisinfectionWeeklyDay,
             thermalDisinfectionTimeMinutes = thermalDisinfectionTimeMinutes,
-            thermalDisinfectionEnergyKwh = thermalDisinfectionEnergyKwh
+            thermalDisinfectionEnergyKwh = thermalDisinfectionEnergyKwh,
+            eheaterEnabled = eheaterEnabled,
+            eheaterBivalenceTempC = eheaterBivalenceTempC,
+            eheaterMaxPowerWithCompKw = eheaterMaxPowerWithCompKw,
+            eheaterDelayKMin = eheaterDelayKMin
         )
     }
 
@@ -551,6 +580,8 @@ class UserSettingsStore(context: Context) : de.breast.telemetry.ThermalParameter
             maxSwitchPointsPerDay = 2,
             targetOperationHoursPerDay = targetOperationHours,
             temperatureSlider = HeatingTemperatureSlider().withValue(sliderTempC),
+            inactiveOffTempC = setbackTempC,
+            syncSetbackTemp = setbackTempUserConfigured,
             dailyBudgetEuro = dailyBudgetEuro,
             estimatedPowerKw = estimatedPowerKw,
             autoPowerModulationEnabled = autoPowerModulationEnabled,

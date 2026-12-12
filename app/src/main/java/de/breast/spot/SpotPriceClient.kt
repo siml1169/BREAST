@@ -152,7 +152,11 @@ data class ElectricityTariffConfig(
                     TariffPricingModel.DYNAMIC_SPOT -> computeGrossCtPerKwh(0.0)
                 }
                 val netTotal = if (vatRate > -1.0) grossCt / (1.0 + vatRate) else grossCt
-                val spotNet = (netTotal - totalNetSurchargeCtPerKwh).coerceAtLeast(0.0)
+                val spotNet = when (pricingModel) {
+                    TariffPricingModel.FLAT_RATE,
+                    TariffPricingModel.TIME_OF_USE -> netTotal.coerceAtLeast(0.0)
+                    TariffPricingModel.DYNAMIC_SPOT -> (netTotal - totalNetSurchargeCtPerKwh).coerceAtLeast(0.0)
+                }
                 slots.add(
                     SpotPriceSlot(
                         startEpochSeconds = slotStart.toInstant().epochSecond,

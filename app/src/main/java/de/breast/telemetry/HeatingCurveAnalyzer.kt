@@ -259,7 +259,8 @@ class HeatingCurveAnalyzer {
             targetSetpointTempC = targetSetpointTempC,
             latitude = latitude,
             longitude = longitude,
-            minDurationHours = 1.0,
+            minDurationHours = 2.0,
+            skipInitialTransitionMinutes = 30,
             enforceNocturnalOnly = true
         )
         val setback = estimator.estimateBuildingHeatLoss(snapshots)

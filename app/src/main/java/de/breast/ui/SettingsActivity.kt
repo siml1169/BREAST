@@ -933,6 +933,181 @@ class SettingsActivity : ComponentActivity() {
             }
             addView(lossSeekBar)
 
+            // Auxiliary Heater (eHeater / Zuheizer) Hardware Guardrails Card
+            val ehI18n = BreastI18n.eheaterSettingsFor(settingsStore.appLanguage)
+            val eheaterCard = LinearLayout(this@SettingsActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                background = roundedBg(palette.badgeBg, palette.badgeStroke, cornerDp = 8)
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                lp.setMargins(0, dp(6), 0, dp(8))
+                layoutParams = lp
+            }
+            eheaterCard.addView(TextView(this@SettingsActivity).apply {
+                text = ehI18n.sectionTitle
+                setTextColor(Color.parseColor(palette.textPrimary))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                setTypeface(typeface, Typeface.BOLD)
+                setPadding(0, 0, 0, dp(2))
+            })
+            eheaterCard.addView(TextView(this@SettingsActivity).apply {
+                text = ehI18n.sectionDesc
+                setTextColor(Color.parseColor(palette.textMuted))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                setPadding(0, 0, 0, dp(6))
+            })
+
+            val eheaterSlidersContainer = LinearLayout(this@SettingsActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                visibility = if (settingsStore.eheaterEnabled) View.VISIBLE else View.GONE
+            }
+
+            val eheaterSwitchRow = LinearLayout(this@SettingsActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(2), 0, dp(4))
+            }
+            eheaterSwitchRow.addView(TextView(this@SettingsActivity).apply {
+                text = ehI18n.enabledSwitchLabel
+                setTextColor(Color.parseColor(palette.textPrimary))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            val eheaterSwitch = Switch(this@SettingsActivity).apply {
+                isChecked = settingsStore.eheaterEnabled
+                setOnCheckedChangeListener { _, isChecked ->
+                    settingsStore.eheaterEnabled = isChecked
+                    eheaterSlidersContainer.visibility = if (isChecked) View.VISIBLE else View.GONE
+                }
+            }
+            eheaterSwitchRow.addView(eheaterSwitch)
+            eheaterCard.addView(eheaterSwitchRow)
+
+            // 1) Bivalence Point Slider (-15°C .. +5°C, step 1°C)
+            val bivHeaderRow = LinearLayout(this@SettingsActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(4), 0, dp(2))
+            }
+            bivHeaderRow.addView(TextView(this@SettingsActivity).apply {
+                text = ehI18n.bivalenceLabel
+                setTextColor(Color.parseColor(palette.textPrimary))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            val bivBadge = TextView(this@SettingsActivity).apply {
+                text = String.format(java.util.Locale.US, "%.0f °C", settingsStore.eheaterBivalenceTempC)
+                setTextColor(Color.parseColor(palette.accentAmber))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTypeface(typeface, Typeface.BOLD)
+                setPadding(dp(8), dp(2), dp(8), dp(2))
+                background = roundedBg(palette.cardBg, palette.badgeStroke, cornerDp = 8)
+            }
+            bivHeaderRow.addView(bivBadge)
+            eheaterSlidersContainer.addView(bivHeaderRow)
+
+            val bivSeekBar = SeekBar(this@SettingsActivity).apply {
+                max = 20 // -15°C .. +5°C (step 1°C)
+                progress = (settingsStore.eheaterBivalenceTempC + 15.0).toInt().coerceIn(0, 20)
+                setPadding(dp(4), dp(4), dp(4), dp(4))
+                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                        val t = -15 + progress
+                        bivBadge.text = "$t °C"
+                    }
+                    override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+                    override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                        val t = (-15 + (seekBar?.progress ?: 15)).toDouble()
+                        settingsStore.eheaterBivalenceTempC = t
+                    }
+                })
+            }
+            eheaterSlidersContainer.addView(bivSeekBar)
+
+            // 2) Max Power w/ Compressor Slider (0 .. 9 kW, step 1 kW)
+            val ehPowHeaderRow = LinearLayout(this@SettingsActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(4), 0, dp(2))
+            }
+            ehPowHeaderRow.addView(TextView(this@SettingsActivity).apply {
+                text = ehI18n.powerCapLabel
+                setTextColor(Color.parseColor(palette.textPrimary))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            val ehPowBadge = TextView(this@SettingsActivity).apply {
+                val kw = settingsStore.eheaterMaxPowerWithCompKw.toInt()
+                text = if (kw <= 0) ehI18n.powerCapOffLabel else "$kw kW"
+                setTextColor(Color.parseColor(palette.accentBlue))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTypeface(typeface, Typeface.BOLD)
+                setPadding(dp(8), dp(2), dp(8), dp(2))
+                background = roundedBg(palette.cardBg, palette.badgeStroke, cornerDp = 8)
+            }
+            ehPowHeaderRow.addView(ehPowBadge)
+            eheaterSlidersContainer.addView(ehPowHeaderRow)
+
+            val ehPowSeekBar = SeekBar(this@SettingsActivity).apply {
+                max = 9 // 0 .. 9 kW (step 1 kW)
+                progress = settingsStore.eheaterMaxPowerWithCompKw.toInt().coerceIn(0, 9)
+                setPadding(dp(4), dp(4), dp(4), dp(4))
+                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                        ehPowBadge.text = if (progress <= 0) ehI18n.powerCapOffLabel else "$progress kW"
+                    }
+                    override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+                    override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                        settingsStore.eheaterMaxPowerWithCompKw = (seekBar?.progress ?: 3).toDouble()
+                    }
+                })
+            }
+            eheaterSlidersContainer.addView(ehPowSeekBar)
+
+            // 3) Activation Delay Slider (100 .. 1000 K·min, step 50 K·min)
+            val ehDelayHeaderRow = LinearLayout(this@SettingsActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(4), 0, dp(2))
+            }
+            ehDelayHeaderRow.addView(TextView(this@SettingsActivity).apply {
+                text = ehI18n.delayKMinLabel
+                setTextColor(Color.parseColor(palette.textPrimary))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            val ehDelayBadge = TextView(this@SettingsActivity).apply {
+                text = "${settingsStore.eheaterDelayKMin} K·min"
+                setTextColor(Color.parseColor(palette.accentGreen))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTypeface(typeface, Typeface.BOLD)
+                setPadding(dp(8), dp(2), dp(8), dp(2))
+                background = roundedBg(palette.cardBg, palette.badgeStroke, cornerDp = 8)
+            }
+            ehDelayHeaderRow.addView(ehDelayBadge)
+            eheaterSlidersContainer.addView(ehDelayHeaderRow)
+
+            val ehDelaySeekBar = SeekBar(this@SettingsActivity).apply {
+                max = 18 // 100 .. 1000 K·min (step 50 K·min)
+                progress = ((settingsStore.eheaterDelayKMin - 100) / 50).coerceIn(0, 18)
+                setPadding(dp(4), dp(4), dp(4), dp(4))
+                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                        val km = 100 + progress * 50
+                        ehDelayBadge.text = "$km K·min"
+                    }
+                    override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+                    override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                        val km = 100 + (seekBar?.progress ?: 4) * 50
+                        settingsStore.eheaterDelayKMin = km
+                    }
+                })
+            }
+            eheaterSlidersContainer.addView(ehDelaySeekBar)
+
+            eheaterCard.addView(eheaterSlidersContainer)
+            addView(eheaterCard)
+
             // Empirical Heat Loss from Night Setback Telemetry
             val setbackCard = LinearLayout(this@SettingsActivity).apply {
                 orientation = LinearLayout.VERTICAL
@@ -1005,7 +1180,8 @@ class SettingsActivity : ComponentActivity() {
                             longitude = settingsStore.weatherLongitude,
                             minHoursAfterSunset = 2.0,
                             enforceNocturnalOnly = true,
-                            minDurationHours = 1.0
+                            minDurationHours = 2.0,
+                            skipInitialTransitionMinutes = 30
                         )
                         val priorLoss = if (settingsStore.historicalHeatLoss25kWeight > 0.0) settingsStore.historicalHeatLoss25kWPerK else null
                         val priorWeight = settingsStore.historicalHeatLoss25kWeight

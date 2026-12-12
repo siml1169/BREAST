@@ -131,8 +131,8 @@ class SetbackHeatLossEstimator(
     val indoorCapacityKwhPerK: Double = 8.5,
     val defaultIndoorTempC: Double = 21.5,
     val targetSetpointTempC: Double? = null,
-    val minDurationHours: Double = 1.0,
-    val skipInitialTransitionMinutes: Int = 15,
+    val minDurationHours: Double = 2.0,
+    val skipInitialTransitionMinutes: Int = 30,
     val latitude: Double = 52.5200,
     val longitude: Double = 13.4050,
     val minHoursAfterSunset: Double = 2.0,
@@ -159,16 +159,35 @@ class SetbackHeatLossEstimator(
         if (snapshots.size < 3) return null
         val sorted = snapshots.sortedBy { it.epochSeconds }
 
-        val candidateBlocks = mutableListOf<List<HeatPumpTelemetrySnapshot>>()
+        // Track each candidate block together with whether an active compressor run preceded it
+        // within 60 minutes, so hydraulic pipe-flush transients are trimmed after compressor shutoff.
+        val candidateBlocks = mutableListOf<Pair<List<HeatPumpTelemetrySnapshot>, Long?>>()
         var currentBlock = mutableListOf<HeatPumpTelemetrySnapshot>()
+        var currentBlockPrecedingActiveEpoch: Long? = null
+        var lastCompressorActiveEpoch: Long? = null
 
         val targetComfort = targetSetpointTempC ?: defaultIndoorTempC
+
+        fun flushCurrentBlock() {
+            if (currentBlock.size >= 3) {
+                candidateBlocks.add(currentBlock to currentBlockPrecedingActiveEpoch)
+            }
+            currentBlock = mutableListOf()
+            currentBlockPrecedingActiveEpoch = null
+        }
 
         for (snap in sorted) {
             val sup = snap.supplyTempC
             val ret = snap.returnTempC
             val out = snap.outdoorTempC
-            val mod = snap.modulationPct ?: 0.0
+            val rawMod = snap.modulationPct
+
+            // Always track compressor activity even outside nocturnal window so post-heating
+            // transients right after sunset/evening setback pulses are accurately detected.
+            val compressorRunning = (rawMod != null && rawMod > 0.0) || snap.isHeatingActive || snap.isDhwActive
+            if (compressorRunning) {
+                lastCompressorActiveEpoch = snap.epochSeconds
+            }
 
             if (sup == null || ret == null || out == null) continue
 
@@ -177,60 +196,71 @@ class SetbackHeatLossEstimator(
                 val instant = Instant.ofEpochSecond(snap.epochSeconds)
                 val isNocturnal = SolarTimeCalculator.isNocturnal(instant, latitude, longitude, minHoursAfterSunset)
                 if (!isNocturnal) {
-                    if (currentBlock.size >= 3) {
-                        candidateBlocks.add(currentBlock)
-                    }
-                    currentBlock = mutableListOf()
+                    flushCurrentBlock()
                     continue
                 }
             }
 
             // Gap check: if there is a gap > 2 hours between snapshots, end current block
             if (currentBlock.isNotEmpty() && (snap.epochSeconds - currentBlock.last().epochSeconds > 7200L)) {
-                if (currentBlock.size >= 3) {
-                    candidateBlocks.add(currentBlock)
-                }
-                currentBlock = mutableListOf()
+                flushCurrentBlock()
             }
 
-            // 2. Strict Setback Mode Condition:
-            // - Scheduled setpoint must be setback level (eco, e.g. <= 18.5C or <= targetComfort - 2.0K)
-            // - Compressor is OFF (modulation < 1.0%)
+            // 2. Strict Pure-Decay Setback Condition:
+            // - Compressor modulation MUST be explicitly measured at strictly 0% (rejects active runs & null readings)
+            // - Scheduled setpoint is setback level (eco <= targetComfort - 1.0K or <= 20.0C)
             // - Space heating and DHW demands are OFF
             // - Circulation loop return & supply equalized (within 1.5K)
             val isSetbackSetpoint = snap.setpointTempC == null ||
-                snap.setpointTempC <= (targetComfort - 2.0) ||
-                snap.setpointTempC <= 18.5
+                snap.setpointTempC <= (targetComfort - 1.0) ||
+                snap.setpointTempC <= 20.0
+
+            val isCompressorStrictlyZero = rawMod != null && rawMod <= 0.0
 
             val isSetback = isSetbackSetpoint &&
+                isCompressorStrictlyZero &&
                 !snap.isHeatingActive &&
                 !snap.isDhwActive &&
-                mod < 1.0 &&
                 kotlin.math.abs(sup - ret) <= 1.5
 
             if (isSetback) {
+                if (currentBlock.isEmpty()) {
+                    currentBlockPrecedingActiveEpoch = lastCompressorActiveEpoch
+                }
                 currentBlock.add(snap)
             } else {
-                if (currentBlock.size >= 3) {
-                    candidateBlocks.add(currentBlock)
-                }
-                currentBlock = mutableListOf()
+                flushCurrentBlock()
             }
         }
-        if (currentBlock.size >= 3) {
-            candidateBlocks.add(currentBlock)
-        }
+        flushCurrentBlock()
 
         if (candidateBlocks.isEmpty()) return null
 
         val validBlocks = mutableListOf<SetbackEstimationResult>()
 
-        for (block in candidateBlocks) {
+        for ((rawBlock, precedingActiveEpoch) in candidateBlocks) {
+            // 3. Enforce post-compressor hydraulic settling trim (skipInitialTransitionMinutes):
+            // When the compressor ran within 60 min before this 0%-mod block (e.g. evening eco=19.5°C cycling),
+            // discard the initial pipe-equalization transient before fitting passive building heat loss.
+            val block = if (skipInitialTransitionMinutes > 0 &&
+                precedingActiveEpoch != null &&
+                (rawBlock.first().epochSeconds - precedingActiveEpoch) <= 3600L
+            ) {
+                val trimCutoffEpoch = max(
+                    precedingActiveEpoch + skipInitialTransitionMinutes * 60L,
+                    rawBlock.first().epochSeconds + skipInitialTransitionMinutes * 60L
+                )
+                rawBlock.filter { it.epochSeconds >= trimCutoffEpoch }
+            } else {
+                rawBlock
+            }
+
+            if (block.size < 4) continue
             val startEpoch = block.first().epochSeconds
             val endEpoch = block.last().epochSeconds
             val totalDurationH = (endEpoch - startEpoch) / 3600.0
 
-            if (totalDurationH < minDurationHours || block.size < 4) continue
+            if (totalDurationH < minDurationHours) continue
 
             val initialRet = block.first().returnTempC ?: continue
             val lastRet = block.last().returnTempC ?: continue

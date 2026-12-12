@@ -150,6 +150,9 @@ data class DailySwitchSchedulePlan(
     val estimatedDailyTotalCostEuro: Double = estimatedDailyCostEuro,
     val estimatedSetbackElectricityKwh: Double = 0.0,
     val estimatedSetbackCostEuro: Double = 0.0,
+    val estimatedSetbackHeatingElectricityKwh: Double = 0.0,
+    val estimatedSetbackHeatingCostEuro: Double = 0.0,
+    val estimatedSetbackActiveMinutes: Int = 0,
     val estimatedAveragePowerKw: Double = 0.0,
     val estimatedModulationPct: Double = 0.0,
     val estimatedDhwElectricityKwh: Double = 0.0,
@@ -167,7 +170,8 @@ data class SwitchScheduleConfig(
     val minWindowMinutes: Int = 45,
     val minGapBetweenWindowsMinutes: Int = 180,
     val temperatureSlider: HeatingTemperatureSlider = HeatingTemperatureSlider(currentValueC = 21.5),
-    val inactiveOffTempC: Double = 15.0,
+    val inactiveOffTempC: Double = 17.0,
+    val syncSetbackTemp: Boolean = false,
     val dailyBudgetEuro: Double? = null,
     val estimatedPowerKw: Double = 0.92,
     val autoPowerModulationEnabled: Boolean = false,
@@ -343,6 +347,50 @@ class SwitchProgramScheduler(
             stepSizeC = stepVal,
             currentValueC = currVal
         )
+    }
+
+    suspend fun resolveActiveHeatingOffSetpoint(
+        apiClient: PointTApiClient,
+        gatewayId: String,
+        hcId: String = "hc1"
+    ): String {
+        val hcProgName = apiClient.getActiveSwitchProgramName(gatewayId, "/heatingCircuits/$hcId")
+        val existingHcProg = apiClient.getSwitchProgram(gatewayId, "/heatingCircuits/$hcId/switchPrograms/$hcProgName")
+        val (_, detectedOff) = detectOnAndOffSetpoints(
+            existingPoints = existingHcProg?.switchPoints.orEmpty(),
+            defaultOn = config.heatingOnSetpoint,
+            defaultOff = config.heatingOffSetpoint
+        )
+        return detectedOff
+    }
+
+    suspend fun fetchHardwareSetbackTempC(
+        apiClient: PointTApiClient,
+        gatewayId: String,
+        hcId: String = "hc1"
+    ): Double? {
+        val offLevel = resolveActiveHeatingOffSetpoint(apiClient, gatewayId, hcId)
+        val node = apiClient.getResource(gatewayId, "/heatingCircuits/$hcId/temperatureLevels/$offLevel")
+            ?: apiClient.getResource(gatewayId, "/heatingCircuits/$hcId/temperatureLevels/${config.heatingOffSetpoint}")
+        return node?.value?.toString()?.toDoubleOrNull()?.coerceIn(15.0, 21.0)
+    }
+
+    suspend fun applySetbackTemperatureSliderValue(
+        apiClient: PointTApiClient,
+        gatewayId: String,
+        sliderTempC: Double,
+        hcId: String = "hc1"
+    ): Double {
+        val setbackSlider = HeatingTemperatureSlider(minTempC = 15.0, maxTempC = 21.0, stepSizeC = 0.5)
+        val snapped = setbackSlider.snap(sliderTempC)
+        val offLevel = resolveActiveHeatingOffSetpoint(apiClient, gatewayId, hcId)
+        apiClient.setHeatingTemperatureLevel(
+            gatewayId = gatewayId,
+            hcId = hcId,
+            levelName = offLevel,
+            temperatureCelsius = snapped
+        )
+        return snapped
     }
 
     suspend fun applyTemperatureSliderValue(
@@ -998,10 +1046,24 @@ class SwitchProgramScheduler(
             temperatureCelsius = sliderTemp
         )
 
-        // If setback (eco) was dialed down to 15.0°C by an earlier run, restore it to 17.0°C and leave setback untouched afterwards
+        // Sync setback (eco) temperature only if user configured it in BREAST;
+        // otherwise preserve any manual HomeCom Easy adjustment (only restoring legacy 15.0°C floor to 17.0°C).
         val ecoNode = apiClient.getResource(gatewayId, "/heatingCircuits/$hcId/temperatureLevels/$hcOffSetpoint")
         val currentEcoC = ecoNode?.value?.toString()?.toDoubleOrNull()
-        val setbackStatus = if (currentEcoC != null && currentEcoC <= 15.0) {
+        val desiredEcoC = config.inactiveOffTempC.coerceIn(15.0, 21.0)
+        val setbackStatus = if (config.syncSetbackTemp) {
+            if (currentEcoC == null || kotlin.math.abs(currentEcoC - desiredEcoC) >= 0.1) {
+                val updated = apiClient.setHeatingTemperatureLevel(
+                    gatewayId = gatewayId,
+                    hcId = hcId,
+                    levelName = hcOffSetpoint,
+                    temperatureCelsius = desiredEcoC
+                )
+                "setback $hcOffSetpoint: ${currentEcoC ?: "?"}°C -> ${desiredEcoC}°C (ok=$updated)"
+            } else {
+                "setback $hcOffSetpoint=${currentEcoC}°C (synced)"
+            }
+        } else if (currentEcoC != null && currentEcoC <= 15.0) {
             val restored = apiClient.setHeatingTemperatureLevel(
                 gatewayId = gatewayId,
                 hcId = hcId,

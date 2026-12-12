@@ -4059,7 +4059,7 @@ class BreastCoreTest {
     }
 
     @Test
-    fun `HolisticScheduleOptimizer schedules dedicated budget-efficiency DHW 105-135 min when live tank temp is low`() {
+    fun `HolisticScheduleOptimizer schedules dedicated single-block DHW 150-180 min when live tank temp is low`() {
         val date = LocalDate.of(2026, 11, 13) // Friday
         val dayStart = date.atStartOfDay(SpotPriceClient.BERLIN_ZONE).toInstant().epochSecond
         val tariff = VattenfallTariffConfig(vatRate = 0.19, regionalSurchargeGrossCtPerKwh = 21.01)
@@ -4093,9 +4093,10 @@ class BreastCoreTest {
             )
         )
         val plan = opt.buildSchedule(date, slots, weather)!!
+        assertEquals("DHW must schedule a single contiguous block (no wasted 60-min split)", 1, plan.dhwWindows.size)
         val totalDhwMinutes = plan.dhwWindows.sumOf { it.durationMinutes }
-        assertTrue("DHW total scheduled duration should be 105..135 min when tank is <= 43C (was $totalDhwMinutes min)",
-            totalDhwMinutes in 105..135)
+        assertTrue("DHW total scheduled duration should be 150..180 min when tank is <= 43C (was $totalDhwMinutes min)",
+            totalDhwMinutes in 150..180)
         assertTrue("DHW must target midday low-price warm trough",
             plan.dhwWindows.any { it.startMinutes >= 600 && it.endMinutes <= 960 })
         assertTrue("Physics breakdown reports rated 1.84 kW single-phase power",
@@ -4761,10 +4762,11 @@ class BreastCoreTest {
             )
         )
         val plan = opt.buildSchedule(tomorrow, slots, freezingWeather)!!
+        assertEquals("Freezing DHW schedule must be a single contiguous block", 1, plan.dhwWindows.size)
         val dhwMin = plan.dhwWindows.sumOf { it.durationMinutes }
         assertTrue(
-            "Freezing weather (-0.5°C) with cold 37.4°C tank must extend DHW window to 135..165 min (was $dhwMin min)",
-            dhwMin in 135..165
+            "Freezing weather (-0.5°C) with cold 37.4°C tank must extend DHW window to 165..195 min (was $dhwMin min)",
+            dhwMin in 165..195
         )
 
         // Sunday thermal disinfection must NOT claim '37.4°C satisfied'
@@ -4881,5 +4883,700 @@ class BreastCoreTest {
             "In freezing weather (0.5°C), inter-day gap must stay near <= 18h instead of 22h (was ${offGapHours}h, start=${startMin / 60}:${startMin % 60})",
             offGapHours <= 18.0
         )
+    }
+
+    @Test
+    fun `ControlUnitSimulator models freezing-fog icing derating and triggers Stage-1 eHeater on sustained sub-zero cold start`() {
+        val sim = ControlUnitSimulator(
+            buildingLossKwPerK = 0.160,
+            screedThermalMassKwhPerK = 5.0,
+            indoorThermalMassKwhPerK = 8.5,
+            calibratedModAt10C = 43.4,
+            calibratedModSlopePerK = 5.8,
+            comfortRoomTempC = 22.0,
+            estimatedElectricalPowerKw = 0.56
+        )
+
+        // Mild weather has zero derating; freezing-fog band (-0.5°C) applies icing + ambient derating
+        assertEquals(1.0, sim.computeCompressorThermalDerating(4.0), 1e-6)
+        assertTrue("Icing band at -0.5°C should derate compressor thermal output below 0.85",
+            sim.computeCompressorThermalDerating(-0.5) < 0.85)
+
+        val prices = DoubleArray(96) { 45.0 }
+
+        // Case 1: Sub-zero cold start (-0.5°C) from cool screed (23.1°C) -> triggers Stage-1 eHeater
+        val subZeroTemps = DoubleArray(24) { -0.5 }
+        val coldRes = sim.simulateSchedule(
+            comfortStartMinute = 120,
+            comfortEndMinute = 690,
+            hourlyTemps = subZeroTemps,
+            slotGrossCtPerKwh = prices,
+            initialReturnTempC = 23.1
+        )
+        assertTrue("Sustained sub-zero cold start must trigger Stage-1 eHeater (got ${coldRes.eheaterElectricityKwh} kWh)",
+            coldRes.eheaterElectricityKwh >= 1.5)
+        assertTrue("eHeater active minutes must be >= 30 min (got ${coldRes.eheaterMinutes})",
+            coldRes.eheaterMinutes >= 30)
+
+        // Case 2: Above-freezing daytime start (+1.8°C) -> zero eHeater
+        val mildColdTemps = DoubleArray(24) { 1.8 }
+        val warmRes = sim.simulateSchedule(
+            comfortStartMinute = 540,
+            comfortEndMinute = 1020,
+            hourlyTemps = mildColdTemps,
+            slotGrossCtPerKwh = prices,
+            initialReturnTempC = 23.1
+        )
+        assertEquals("Above-freezing (+1.8°C) start must not trigger eHeater", 0.0, warmRes.eheaterElectricityKwh, 1e-6)
+    }
+
+    @Test
+    fun `HolisticScheduleOptimizer shifts away from sub-zero pre-dawn eHeater trap into warmer daytime window`() {
+        val date = LocalDate.of(2026, 11, 24) // Tuesday (non-Sunday)
+        val zone = SpotPriceClient.BERLIN_ZONE
+        val dayStart = date.atStartOfDay(zone).toInstant().epochSecond
+        val tariff = VattenfallTariffConfig(vatRate = 0.19, regionalSurchargeGrossCtPerKwh = 21.01)
+
+        // Pre-dawn (00:00-07:00) is ~5.5 ct/kWh cheaper gross, but sub-zero (-0.6°C) triggering eHeater;
+        // Daytime (09:00-17:00) is +2.0°C (zero eHeater) at moderately higher spot price
+        val slots = (0 until 24).map { h ->
+            val spotEur = when (h) {
+                in 0..7 -> 160.0   // ~44.5 ct gross
+                in 8..17 -> 205.0  // ~49.8 ct gross
+                else -> 250.0      // ~55.2 ct gross
+            }
+            SpotPriceSlot(
+                startEpochSeconds = dayStart + h * 3600L,
+                endEpochSeconds = dayStart + (h + 1) * 3600L,
+                spotEurPerMwh = spotEur,
+                spotNetCtPerKwh = spotEur / 10.0,
+                totalGrossCtPerKwh = tariff.computeGrossCtPerKwh(spotEur)
+            )
+        }
+        val weather = (0 until 24).map { h ->
+            val tempC = when (h) {
+                in 0..7 -> -0.6
+                in 8..16 -> 2.2
+                else -> 0.5
+            }
+            HourlyWeatherForecast(String.format(java.util.Locale.US, "2026-11-24T%02d:00", h), tempC)
+        }
+        val opt = HolisticScheduleOptimizer(
+            config = HolisticOptimizationConfig(
+                targetHeatingTempC = 22.0,
+                targetDailyRuntimeHours = 8.0,
+                buildingLossKwPerK = 0.160,
+                calibratedModulationAt10C = 43.4,
+                calibratedModulationSlopePerK = 5.8,
+                estimatedPowerKw = 0.56,
+                liveStartingReturnTempC = 23.0,
+                preference = OptimizationPreference.BALANCED
+            )
+        )
+        val plan = opt.buildSchedule(date, slots, weather)!!
+        val win = plan.heatingWindows.first()
+        assertTrue(
+            "Optimizer must avoid sub-zero pre-dawn eHeater trap and start in warmer daytime (>= 07:00, was ${win.startMinutes / 60}:${win.startMinutes % 60})",
+            win.startMinutes >= 420
+        )
+    }
+
+    @Test
+    fun `SetbackSliderStrings are non-blank and well-formatted across EN, DE, ZH`() {
+        for (lang in de.breast.auth.AppLanguage.entries) {
+            val s = de.breast.ui.BreastI18n.setbackSliderStringsFor(lang)
+            assertTrue("Label blank for $lang", s.setbackTargetLabel.isNotBlank())
+            assertTrue("Desc blank for $lang", s.setbackTargetDesc.isNotBlank())
+            assertTrue("Toast blank for $lang", String.format(s.setbackPushedToastFormat, 19.5).contains("19"))
+            assertTrue("Synced format blank for $lang", String.format(s.setbackSyncedFromHpFormat, 19.5).contains("19"))
+        }
+    }
+
+    @Test
+    fun `ControlUnitSimulator higher setback temperature reduces sub-zero eHeater consumption`() {
+        val prices = DoubleArray(96) { 45.0 }
+        val subZeroTemps = DoubleArray(24) { -0.5 }
+
+        // Deep 17.0°C setback allows screed return temp to drop before 06:00 comfort ramp -> trips eHeater
+        val deepSetbackSim = ControlUnitSimulator(
+            buildingLossKwPerK = 0.160,
+            screedThermalMassKwhPerK = 5.0,
+            indoorThermalMassKwhPerK = 8.5,
+            calibratedModAt10C = 43.4,
+            calibratedModSlopePerK = 5.8,
+            comfortRoomTempC = 22.0,
+            setbackRoomTempC = 17.0,
+            estimatedElectricalPowerKw = 0.56
+        )
+        val deepRes = deepSetbackSim.simulateSchedule(
+            comfortStartMinute = 360,
+            comfortEndMinute = 840,
+            hourlyTemps = subZeroTemps,
+            slotGrossCtPerKwh = prices,
+            initialReturnTempC = null
+        )
+
+        // Warm 19.5°C setback keeps screed closer to comfort target -> avoids or sharply cuts Stage-1 eHeater
+        val warmSetbackSim = ControlUnitSimulator(
+            buildingLossKwPerK = 0.160,
+            screedThermalMassKwhPerK = 5.0,
+            indoorThermalMassKwhPerK = 8.5,
+            calibratedModAt10C = 43.4,
+            calibratedModSlopePerK = 5.8,
+            comfortRoomTempC = 22.0,
+            setbackRoomTempC = 19.5,
+            estimatedElectricalPowerKw = 0.56
+        )
+        val warmRes = warmSetbackSim.simulateSchedule(
+            comfortStartMinute = 360,
+            comfortEndMinute = 840,
+            hourlyTemps = subZeroTemps,
+            slotGrossCtPerKwh = prices,
+            initialReturnTempC = null
+        )
+
+        assertTrue(
+            "Raising setback from 17.0°C to 19.5°C must reduce sub-zero eHeater consumption (deep=${deepRes.eheaterElectricityKwh} kWh, warm=${warmRes.eheaterElectricityKwh} kWh)",
+            warmRes.eheaterElectricityKwh < deepRes.eheaterElectricityKwh
+        )
+    }
+
+    @Test
+    fun `HolisticScheduleOptimizer expands runtime corridor in sub-zero weather while respecting BUDGET lock`() {
+        val date = LocalDate.of(2026, 11, 30) // Monday
+        val zone = SpotPriceClient.BERLIN_ZONE
+        val dayStart = date.atStartOfDay(zone).toInstant().epochSecond
+        val tariff = VattenfallTariffConfig(vatRate = 0.19, regionalSurchargeGrossCtPerKwh = 21.01)
+
+        val slots = (0 until 24).map { h ->
+            val spotEur = if (h in 0..11) 140.0 else 210.0
+            SpotPriceSlot(
+                startEpochSeconds = dayStart + h * 3600L,
+                endEpochSeconds = dayStart + (h + 1) * 3600L,
+                spotEurPerMwh = spotEur,
+                spotNetCtPerKwh = spotEur / 10.0,
+                totalGrossCtPerKwh = tariff.computeGrossCtPerKwh(spotEur)
+            )
+        }
+        val subZeroWeather = (0 until 24).map { h ->
+            HourlyWeatherForecast(String.format(java.util.Locale.US, "2026-11-30T%02d:00", h), -0.8)
+        }
+
+        // BALANCED mode at -0.8°C with 8.0h target -> automatically expands floor to >= 10.0h
+        val balancedOpt = HolisticScheduleOptimizer(
+            config = HolisticOptimizationConfig(
+                targetHeatingTempC = 22.0,
+                setbackTempC = 19.5,
+                targetDailyRuntimeHours = 8.0,
+                preference = OptimizationPreference.BALANCED
+            )
+        )
+        val balancedPlan = balancedOpt.buildSchedule(date, slots, subZeroWeather)!!
+        val balancedHours = balancedPlan.plannedOperationMinutes / 60.0
+        assertTrue(
+            "Sub-zero BALANCED mode must expand runtime corridor to >= 10.0h (was ${balancedHours}h)",
+            balancedHours >= 10.0 - 1e-6
+        )
+        assertTrue(
+            "Physics audit must document Sub-Zero Anti-eHeater Expansion",
+            balancedPlan.physicsBreakdown.orEmpty().contains("Sub-Zero Anti-eHeater Expansion")
+        )
+        assertTrue(
+            "Physics audit must report configured setback temp 19.5°C",
+            balancedPlan.physicsBreakdown.orEmpty().contains("19.5°C")
+        )
+
+        // BUDGET mode must preserve strict 8.0h target lock
+        val budgetOpt = HolisticScheduleOptimizer(
+            config = HolisticOptimizationConfig(
+                targetHeatingTempC = 22.0,
+                setbackTempC = 19.5,
+                targetDailyRuntimeHours = 8.0,
+                preference = OptimizationPreference.BUDGET
+            )
+        )
+        val budgetPlan = budgetOpt.buildSchedule(date, slots, subZeroWeather)!!
+        assertEquals(
+            "BUDGET mode must strictly preserve 8.0h target lock even in sub-zero weather",
+            8.0,
+            budgetPlan.plannedOperationMinutes / 60.0,
+            1e-6
+        )
+    }
+
+    @Test
+    fun `EheaterSettingsStrings are non-blank across EN, DE, ZH`() {
+        for (lang in de.breast.auth.AppLanguage.entries) {
+            val s = de.breast.ui.BreastI18n.eheaterSettingsFor(lang)
+            assertTrue("Title blank for $lang", s.sectionTitle.isNotBlank())
+            assertTrue("Desc blank for $lang", s.sectionDesc.isNotBlank())
+            assertTrue("Switch blank for $lang", s.enabledSwitchLabel.isNotBlank())
+            assertTrue("Bivalence blank for $lang", s.bivalenceLabel.isNotBlank())
+            assertTrue("PowerCap blank for $lang", s.powerCapLabel.isNotBlank())
+            assertTrue("PowerCapOff blank for $lang", s.powerCapOffLabel.isNotBlank())
+            assertTrue("Delay blank for $lang", s.delayKMinLabel.isNotBlank())
+        }
+    }
+
+    @Test
+    fun `HolisticScheduleOptimizer keeps cheap midnight sub-zero window when hardware Bivalenzpunkt locks out eHeater`() {
+        val date = LocalDate.of(2026, 11, 30)
+        val zone = SpotPriceClient.BERLIN_ZONE
+        val dayStart = date.atStartOfDay(zone).toInstant().epochSecond
+        val tariff = VattenfallTariffConfig(vatRate = 0.19, regionalSurchargeGrossCtPerKwh = 21.01)
+
+        // Nov 30 price curve: 00:00-05:59 is ~48 ct gross vs daytime ~60-62 ct gross (~13 ct/kWh cheaper)
+        val slots = (0 until 24).map { h ->
+            val spotEur = when (h) {
+                in 0..5 -> 185.0   // ~48 ct gross
+                in 6..19 -> 290.0  // ~60.5 ct gross
+                else -> 210.0      // ~51 ct gross
+            }
+            SpotPriceSlot(
+                startEpochSeconds = dayStart + h * 3600L,
+                endEpochSeconds = dayStart + (h + 1) * 3600L,
+                spotEurPerMwh = spotEur,
+                spotNetCtPerKwh = spotEur / 10.0,
+                totalGrossCtPerKwh = tariff.computeGrossCtPerKwh(spotEur)
+            )
+        }
+        // Night is -0.8°C, daytime rises to +1.2°C (avg ~0.2°C)
+        val weather = (0 until 24).map { h ->
+            val t = if (h in 0..7) -0.8 else if (h in 10..17) 1.2 else 0.1
+            HourlyWeatherForecast(String.format(java.util.Locale.US, "2026-11-30T%02d:00", h), t)
+        }
+
+        val opt = HolisticScheduleOptimizer(
+            config = HolisticOptimizationConfig(
+                targetHeatingTempC = 22.0,
+                setbackTempC = 20.0,
+                targetDailyRuntimeHours = 10.0,
+                buildingLossKwPerK = 0.160,
+                calibratedModulationAt10C = 43.4,
+                calibratedModulationSlopePerK = 5.8,
+                estimatedPowerKw = 0.69,
+                liveStartingReturnTempC = 25.1,
+                previousDayWindowEndMinute = 690, // Previous day ended at 11:30
+                preference = OptimizationPreference.BALANCED,
+                eheaterEnabled = true,
+                eheaterBivalenceTempC = -6.0,
+                eheaterMaxPowerWithCompKw = 2.0,
+                eheaterDelayKMin = 500
+            )
+        )
+        val plan = opt.buildSchedule(date, slots, weather)!!
+        val win = plan.heatingWindows.first()
+        assertTrue(
+            "With Bivalenzpunkt=-6°C locking out eHeater at -0.8°C, optimizer must capture cheap midnight valley (start <= 01:00, was ${win.startMinutes / 60}:${win.startMinutes % 60})",
+            win.startMinutes <= 60
+        )
+        val audit = plan.physicsBreakdown.orEmpty()
+        assertTrue("Physics audit must display configured Bivalence <= -6°C, Cap 2 kW, Delay 500 K·min",
+            audit.contains("Bivalence <= -6°C") && audit.contains("Cap 2 kW") && audit.contains("Delay 500 K·min"))
+        assertTrue("Physics audit must NOT report eHeater kWh when Bivalenzpunkt=-6°C",
+            !audit.contains("CH Aux Electric Heater (eHeater, COP 1.0)"))
+    }
+
+    @Test
+    fun `HolisticScheduleOptimizer never splits DHW into short 60-min windows on dual-trough days`() {
+        val date = LocalDate.of(2026, 12, 2) // Wednesday dual-trough price day
+        val dayStart = date.atStartOfDay(SpotPriceClient.BERLIN_ZONE).toInstant().epochSecond
+        val tariff = VattenfallTariffConfig(vatRate = 0.19, regionalSurchargeGrossCtPerKwh = 21.01)
+
+        // Two equally cheap troughs (04:00-06:00 and 12:00-15:00) that previously triggered Strategy B split
+        val slots = (0 until 24).map { h ->
+            val net = when (h) {
+                in 4..5, in 12..14 -> 10.0
+                else -> 22.0
+            }
+            SpotPriceSlot(
+                startEpochSeconds = dayStart + h * 3600L,
+                endEpochSeconds = dayStart + (h + 1) * 3600L,
+                spotEurPerMwh = net * 10.0,
+                spotNetCtPerKwh = net,
+                totalGrossCtPerKwh = tariff.computeGrossCtPerKwh(net * 10.0)
+            )
+        }
+        val weather = (0 until 24).map { h ->
+            HourlyWeatherForecast(String.format(java.util.Locale.US, "2026-12-02T%02d:00", h), 5.5)
+        }
+        val opt = HolisticScheduleOptimizer(
+            config = HolisticOptimizationConfig(
+                targetHeatingTempC = 22.0,
+                targetDailyRuntimeHours = 10.0,
+                decoupleDhwScheduleEnabled = true,
+                dhwModelingEnabled = true,
+                liveDhwTankTempC = 43.0,
+                preference = OptimizationPreference.BUDGET
+            )
+        )
+        val plan = opt.buildSchedule(date, slots, weather)!!
+        assertEquals("Must schedule exactly 1 contiguous DHW window (no wasted 60-min split)", 1, plan.dhwWindows.size)
+        val dur = plan.dhwWindows.first().durationMinutes
+        assertTrue("Single contiguous DHW window must be >= 150 min to clear ~75-min coil warmup lag (was $dur min)", dur >= 150)
+        assertTrue("Physics audit should report 75 min coil lag", plan.physicsBreakdown.orEmpty().contains("Coil Lag 75 min"))
+    }
+
+    @Test
+    fun `SetbackHeatLossEstimator rejects null modulation and short post-compressor cycling gaps during raised eco setback`() {
+        val estimator = SetbackHeatLossEstimator(
+            floorScreedCapacityKwhPerK = 4.8,
+            defaultIndoorTempC = 21.5,
+            targetSetpointTempC = 21.5,
+            minDurationHours = 2.0,
+            skipInitialTransitionMinutes = 30,
+            latitude = 52.5200,
+            longitude = 13.4050,
+            minHoursAfterSunset = 2.0,
+            enforceNocturnalOnly = true
+        )
+
+        val baseSec = 1796581200L // 2026-12-06 18:20:00 UTC (19:20 CET, strictly nocturnal)
+
+        // Case A: Missing modulation (null) must NOT be treated as 0% compressor
+        val nullModSnaps = (0 until 12).map { i ->
+            val ret = 25.0 - (i * 0.25) * 0.30
+            HeatPumpTelemetrySnapshot(
+                timestampIso = "2026-12-06T18:20:00Z",
+                epochSeconds = baseSec + i * 900L,
+                outdoorTempC = 2.6,
+                supplyTempC = ret,
+                returnTempC = ret,
+                modulationPct = null,
+                setpointTempC = 19.5
+            )
+        }
+        assertNull("Snapshots with null modulationPct must be rejected (require strict 0% compressor)",
+            estimator.estimateBuildingHeatLoss(nullModSnaps))
+
+        // Case B: Short 1.5h 0%-mod gap squeezed between evening eco=19.5°C compressor pulses (Dec 6 pattern)
+        val cyclingSnaps = mutableListOf<HeatPumpTelemetrySnapshot>()
+        // 18:05 UTC: compressor active at 35%
+        cyclingSnaps.add(
+            HeatPumpTelemetrySnapshot("2026-12-06T18:05:00Z", baseSec - 900L, outdoorTempC = 2.6,
+                supplyTempC = 29.5, returnTempC = 26.8, modulationPct = 35.0, demand = "ch", chStatus = "on", setpointTempC = 19.5)
+        )
+        // 18:20..19:50 UTC (1.5h @ 0% mod): steep post-burst pipe-flush drop 26.8 -> 25.2°C
+        for (i in 0..6) {
+            val ret = 26.8 - i * (1.6 / 6.0)
+            cyclingSnaps.add(
+                HeatPumpTelemetrySnapshot("2026-12-06T18:20:00Z", baseSec + i * 900L, outdoorTempC = 2.6,
+                    supplyTempC = ret, returnTempC = ret, modulationPct = 0.0, demand = "idle", chStatus = "off", setpointTempC = 19.5)
+            )
+        }
+        // 20:05 UTC: compressor turns back on to hold 19.5°C setback
+        cyclingSnaps.add(
+            HeatPumpTelemetrySnapshot("2026-12-06T20:05:00Z", baseSec + 7 * 900L, outdoorTempC = 2.6,
+                supplyTempC = 29.0, returnTempC = 25.3, modulationPct = 30.0, demand = "ch", chStatus = "on", setpointTempC = 19.5)
+        )
+        assertNull("Short 1.5h post-compressor pause between eco=19.5°C cycles must be rejected after 30-min settling trim",
+            estimator.estimateBuildingHeatLoss(cyclingSnaps))
+    }
+
+    @Test
+    fun `SetbackHeatLossEstimator trims 30-min post-compressor pipe transient on long zero-mod nocturnal decay`() {
+        val estimator = SetbackHeatLossEstimator(
+            floorScreedCapacityKwhPerK = 4.8,
+            defaultIndoorTempC = 21.5,
+            targetSetpointTempC = 21.5,
+            minDurationHours = 2.0,
+            skipInitialTransitionMinutes = 30,
+            latitude = 52.5200,
+            longitude = 13.4050,
+            minHoursAfterSunset = 2.0,
+            enforceNocturnalOnly = true
+        )
+
+        val baseSec = 1796581200L // 2026-12-06 18:20:00 UTC (nocturnal)
+        val snaps = mutableListOf<HeatPumpTelemetrySnapshot>()
+
+        // Active compressor pulse just before shutoff
+        snaps.add(
+            HeatPumpTelemetrySnapshot("2026-12-06T18:05:00Z", baseSec - 900L, outdoorTempC = 2.0,
+                supplyTempC = 30.0, returnTempC = 26.8, modulationPct = 40.0, demand = "ch", chStatus = "on", setpointTempC = 19.5)
+        )
+        // First 30 min (t = 0, 15m): steep hydraulic pipe-flush transient 26.8 -> 25.9 -> 25.4
+        snaps.add(
+            HeatPumpTelemetrySnapshot("2026-12-06T18:20:00Z", baseSec, outdoorTempC = 2.0,
+                supplyTempC = 26.8, returnTempC = 26.8, modulationPct = 0.0, demand = "idle", chStatus = "off", setpointTempC = 19.5)
+        )
+        snaps.add(
+            HeatPumpTelemetrySnapshot("2026-12-06T18:35:00Z", baseSec + 900L, outdoorTempC = 2.0,
+                supplyTempC = 25.9, returnTempC = 25.9, modulationPct = 0.0, demand = "idle", chStatus = "off", setpointTempC = 19.5)
+        )
+        // Next 3.0 hours (t = 30m .. 210m): clean steady passive decay at 0.25 K/h from 25.4°C -> 24.65°C
+        for (i in 0..12) {
+            val tSec = baseSec + 1800L + i * 900L
+            val ret = 25.4 - (i * 0.25) * 0.25
+            snaps.add(
+                HeatPumpTelemetrySnapshot("2026-12-06T18:50:00Z", tSec, outdoorTempC = 2.0,
+                    supplyTempC = ret, returnTempC = ret, modulationPct = 0.0, demand = "idle", chStatus = "off", setpointTempC = 19.5)
+            )
+        }
+
+        val res = estimator.estimateBuildingHeatLoss(snaps)
+        assertNotNull("Long 3.5h 0%-mod nocturnal decay (3.0h remaining after 30-min trim) must be accepted", res)
+        assertEquals(
+            "Trimming initial 30-min pipe transient must recover true ~0.25 K/h passive decay rate (was ${res!!.coolingRateKPerHour})",
+            0.25,
+            res.coolingRateKPerHour,
+            0.03
+        )
+        assertEquals(3.0, res.durationHours, 0.05)
+    }
+
+    @Test
+    fun `ControlUnitSimulator models closed-loop setback heating at eco 19_5C matching Dec 8-10 telemetry`() {
+        // Replay mild 6.9°C December day (Dec 8-9) with 00:00-10:00 comfort @ 21.5°C and eco setback
+        val hourlyTemps = DoubleArray(24) { 6.9 }
+        val slotGrossCt = DoubleArray(96) { 50.0 }
+
+        val warmEcoSim = ControlUnitSimulator(
+            buildingLossKwPerK = 0.160,
+            screedThermalMassKwhPerK = 5.0,
+            indoorThermalMassKwhPerK = 8.5,
+            calibratedModAt10C = 43.13,
+            calibratedModSlopePerK = 5.78,
+            comfortRoomTempC = 21.5,
+            setbackRoomTempC = 19.5,
+            nominalThermalKw = 4.5,
+            standbyPowerKw = 0.045,
+            parasiticBaselinePowerKw = 0.045,
+            estimatedElectricalPowerKw = 0.92
+        )
+        val warmEcoRes = warmEcoSim.simulateSchedule(
+            comfortStartMinute = 0,
+            comfortEndMinute = 600,
+            hourlyTemps = hourlyTemps,
+            slotGrossCtPerKwh = slotGrossCt,
+            rasterMinutes = 15,
+            initialReturnTempC = 24.8
+        )
+
+        // At 6.9°C with eco = 19.5°C, setback heating must activate for several hours (~3-8h)
+        assertTrue(
+            "Warm eco=19.5°C must trigger active setback heating at 6.9°C (was ${warmEcoRes.setbackActiveMinutes / 60.0}h)",
+            warmEcoRes.setbackActiveMinutes >= 150
+        )
+        assertTrue(
+            "Setback heating kWh at eco=19.5°C should be realistic ~1.5-6.5 kWh (was ${warmEcoRes.setbackHeatingElectricityKwh})",
+            warmEcoRes.setbackHeatingElectricityKwh in 1.5..6.5
+        )
+        // Exact energy conservation: window + dhw + setbackHeating + setbackStandby == total
+        assertEquals(
+            warmEcoRes.windowElectricityKwh + warmEcoRes.dhwElectricityKwh +
+                warmEcoRes.setbackHeatingElectricityKwh + warmEcoRes.setbackStandbyElectricityKwh,
+            warmEcoRes.totalElectricityKwh,
+            1e-6
+        )
+        // Comfort-window modulation stays clean (unpolluted by low-mod setback cruising)
+        assertTrue(
+            "Comfort-window average modulation must reflect comfort regime (> 50%, was ${warmEcoRes.averageModulationPct}%)",
+            warmEcoRes.averageModulationPct > 50.0
+        )
+
+        // Deep eco=16.0°C at 6.9°C stays well below screed return -> much less or zero setback heating
+        val deepEcoSim = ControlUnitSimulator(
+            buildingLossKwPerK = 0.160,
+            screedThermalMassKwhPerK = 5.0,
+            indoorThermalMassKwhPerK = 8.5,
+            calibratedModAt10C = 43.13,
+            calibratedModSlopePerK = 5.78,
+            comfortRoomTempC = 21.5,
+            setbackRoomTempC = 16.0,
+            nominalThermalKw = 4.5,
+            standbyPowerKw = 0.045,
+            parasiticBaselinePowerKw = 0.045,
+            estimatedElectricalPowerKw = 0.92
+        )
+        val deepEcoRes = deepEcoSim.simulateSchedule(
+            comfortStartMinute = 0,
+            comfortEndMinute = 600,
+            hourlyTemps = hourlyTemps,
+            slotGrossCtPerKwh = slotGrossCt,
+            rasterMinutes = 15,
+            initialReturnTempC = 24.8
+        )
+        assertTrue(
+            "Raised eco=19.5°C must consume significantly more setback heating than deep eco=16.0°C (${warmEcoRes.setbackHeatingElectricityKwh} vs ${deepEcoRes.setbackHeatingElectricityKwh})",
+            warmEcoRes.setbackHeatingElectricityKwh > deepEcoRes.setbackHeatingElectricityKwh + 1.0
+        )
+    }
+
+    @Test
+    fun `HolisticScheduleOptimizer includes setback heating in 24h total energy cost and physics audit`() {
+        val date = LocalDate.of(2026, 12, 8)
+        val zone = SpotPriceClient.BERLIN_ZONE
+        val dayStart = date.atStartOfDay(zone).toInstant().epochSecond
+        val tariff = VattenfallTariffConfig(vatRate = 0.19, regionalSurchargeGrossCtPerKwh = 21.01)
+
+        val slots = (0 until 24).map { h ->
+            val spotEur = if (h in 0..9) 180.0 else 280.0
+            SpotPriceSlot(
+                startEpochSeconds = dayStart + h * 3600L,
+                endEpochSeconds = dayStart + (h + 1) * 3600L,
+                spotEurPerMwh = spotEur,
+                spotNetCtPerKwh = spotEur / 10.0,
+                totalGrossCtPerKwh = tariff.computeGrossCtPerKwh(spotEur)
+            )
+        }
+        val weather = (0 until 24).map { h ->
+            HourlyWeatherForecast(String.format(java.util.Locale.US, "2026-12-08T%02d:00", h), 6.9)
+        }
+
+        val config = HolisticOptimizationConfig(
+            targetHeatingTempC = 21.5,
+            setbackTempC = 19.5,
+            targetDailyRuntimeHours = 10.0,
+            buildingLossKwPerK = 0.160,
+            calibratedModulationAt10C = 43.13,
+            calibratedModulationSlopePerK = 5.78,
+            estimatedPowerKw = 0.92,
+            preference = OptimizationPreference.BUDGET,
+            dhwModelingEnabled = true,
+            decoupleDhwScheduleEnabled = true,
+            liveDhwTankTempC = 43.0
+        )
+        val opt = HolisticScheduleOptimizer(config = config)
+        val plan = opt.buildSchedule(date, slots, weather)!!
+
+        assertTrue(
+            "Plan must include non-trivial setback heating kWh at eco=19.5°C (was ${plan.estimatedSetbackHeatingElectricityKwh})",
+            plan.estimatedSetbackHeatingElectricityKwh >= 1.0
+        )
+        assertTrue(
+            "Plan must track active setback heating minutes (was ${plan.estimatedSetbackActiveMinutes} min)",
+            plan.estimatedSetbackActiveMinutes >= 120
+        )
+        assertEquals(
+            "24h total kWh must equal window + DHW + total setback kWh",
+            plan.estimatedElectricityKwh + plan.estimatedDhwElectricityKwh + plan.estimatedSetbackElectricityKwh,
+            plan.estimatedDailyTotalElectricityKwh,
+            0.02
+        )
+        assertEquals(
+            "24h total cost must equal window + DHW + total setback cost",
+            plan.estimatedDailyCostEuro + plan.estimatedDhwCostEuro + plan.estimatedSetbackCostEuro,
+            plan.estimatedDailyTotalCostEuro,
+            0.02
+        )
+        val audit = plan.physicsBreakdown ?: ""
+        assertTrue("Physics Audit must show Setback Heating line (got:\n$audit)", audit.contains("Setback Heating (eco 19.5°C)"))
+        assertTrue("Physics Audit must show Setback Heating Cost line", audit.contains("Setback Heating Cost (eco 19.5°C)"))
+
+        // Verify schedule card summary surfaces Eco kWh alongside CH & DHW
+        val summary = de.breast.daemon.AutoScheduleDaemon.formatPlanSummary(
+            plan = plan,
+            cfg = SwitchScheduleConfig(
+                temperatureSlider = HeatingTemperatureSlider(currentValueC = 21.5),
+                inactiveOffTempC = 19.5
+            ),
+            holisticConfig = config
+        )
+        assertTrue("Schedule card summary must surface '+ X.X Eco' when setback heating > 0.1 kWh (got:\n$summary)", summary.contains("Eco"))
+    }
+
+    @Test
+    fun `reconcileStateForDay promotes tomorrow applied temperature and heals stale midday-locked setpoint from DB`() {
+        // Case 1: Midnight rollover after Midday Lock synced tomorrow at 21.5°C while today was locked at 22.0°C
+        val staleMiddayState = de.breast.daemon.ScheduleSyncState(
+            lastSyncedTodayDate = "2026-12-10",
+            lastSyncedTomorrowDate = "2026-12-11",
+            lastAppliedSliderTempC = 22.0,
+            lastAppliedOperationHours = 10.0,
+            appliedPreferenceId = "efficiency",
+            tomorrowAppliedSliderTempC = 21.5,
+            tomorrowAppliedOperationHours = 10.0,
+            tomorrowAppliedPreferenceId = "budget",
+            tomorrowWindowSummary = "00:00 – 10:00 (10.0 h) • Target 21.5 °C"
+        )
+        val rolledOver = de.breast.daemon.AutoScheduleDaemon.reconcileStateForDay(
+            state = staleMiddayState,
+            todayStr = "2026-12-11",
+            tomorrowStr = "2026-12-12"
+        )
+        assertEquals("2026-12-11", rolledOver.lastSyncedTodayDate)
+        assertEquals("Midnight rollover must promote tomorrow's 21.5°C target into lastAppliedSliderTempC",
+            21.5, rolledOver.lastAppliedSliderTempC ?: 0.0, 1e-4)
+        assertEquals("budget", rolledOver.appliedPreferenceId)
+        assertNull("Promoted tomorrow metadata must clear when next day not yet synced", rolledOver.tomorrowAppliedSliderTempC)
+
+        // Case 2: Already-current day with stale cached 22.0°C heals immediately from SQLite enforced_schedules (21.5°C)
+        val staleSameDayState = de.breast.daemon.ScheduleSyncState(
+            lastSyncedTodayDate = "2026-12-11",
+            lastAppliedSliderTempC = 22.0,
+            appliedPreferenceId = "efficiency",
+            todayWindowSummary = "00:00 – 10:00 (10.0 h) • Target 21.5 °C"
+        )
+        val dbToday = de.breast.telemetry.EnforcedScheduleRecord(
+            id = 28L,
+            targetDate = "2026-12-11",
+            dayOfWeekCode = "Fr",
+            hcSignature = "0:comfort2;600:eco",
+            dhwSignature = "705:low;900:off",
+            startMinute = 0,
+            endMinute = 600,
+            durationMinutes = 600,
+            targetTempC = 21.5,
+            avgGrossCtPerKwh = 44.4,
+            avgSpotNetCtPerKwh = 15.4,
+            estWindowCostEuro = 4.65,
+            estDailyCostEuro = 5.77,
+            estElectricityKwh = 10.4,
+            estAveragePowerKw = 1.04,
+            estModulationPct = 88.0,
+            estOutdoorTempC = 2.2,
+            estCop = 4.4,
+            preferenceId = "budget",
+            enforcedAtIso = "2026-12-10T13:38:53+01:00",
+            status = de.breast.telemetry.EnforcedScheduleRecord.STATUS_ENFORCED,
+            summaryText = "00:00 – 10:00 (10.0 h) • Target 21.5 °C",
+            physicsBreakdown = null
+        )
+        val healed = de.breast.daemon.AutoScheduleDaemon.reconcileStateForDay(
+            state = staleSameDayState,
+            todayStr = "2026-12-11",
+            tomorrowStr = "2026-12-12",
+            dbTodayRecord = dbToday
+        )
+        assertEquals("Same-day reconciliation must heal stale 22.0°C from authoritative DB record (21.5°C)",
+            21.5, healed.lastAppliedSliderTempC ?: 0.0, 1e-4)
+        assertEquals("budget", healed.appliedPreferenceId)
+    }
+
+    @Test
+    fun `ElectricityTariffConfig FLAT_RATE uses true net price without falsely triggering zero-price extension`() {
+        val date = LocalDate.of(2026, 12, 12)
+        // Low 22.0 ct/kWh gross flat rate (below typical 25.4 ct dynamic surcharge floor)
+        val tariff = ElectricityTariffConfig(
+            pricingModel = TariffPricingModel.FLAT_RATE,
+            vatRate = 0.19,
+            netSurchargeCtPerKwh = 21.86,
+            flatPriceGrossCtPerKwh = 22.0
+        )
+        val slots = tariff.generateSyntheticSlots(date, date)
+        assertEquals(96, slots.size)
+        assertEquals(22.0, slots.first().totalGrossCtPerKwh, 1e-4)
+        assertEquals(22.0 / 1.19, slots.first().spotNetCtPerKwh, 1e-3)
+        assertTrue("Flat rate spotNet must remain > 1.0 ct so zero-price extension never misfires",
+            slots.all { it.spotNetCtPerKwh > 1.0 })
+
+        // Verify HolisticScheduleOptimizer respects strict 8.0h Budget runtime without false zero-price stretch
+        val weather = (0 until 24).map { h ->
+            val tempC = if (h in 11..16) 9.0 else 3.0
+            HourlyWeatherForecast(String.format(java.util.Locale.US, "2026-12-12T%02d:00", h), tempC)
+        }
+        val opt = HolisticScheduleOptimizer(
+            config = HolisticOptimizationConfig(
+                targetHeatingTempC = 21.5,
+                targetDailyRuntimeHours = 8.0,
+                preference = OptimizationPreference.BUDGET
+            )
+        )
+        val plan = opt.buildSchedule(date, slots, weather)!!
+        assertEquals("Flat-rate Budget Priority must stay at exact 8.0h (480 min) with zero false extension",
+            480, plan.plannedOperationMinutes)
+        assertTrue("Flat-rate holistic schedule should target warmer daytime hours (start >= 07:00, was ${plan.heatingWindows.first().startMinutes / 60}h)",
+            plan.heatingWindows.first().startMinutes >= 420)
     }
 }

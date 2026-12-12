@@ -130,7 +130,14 @@ class MainActivity : ComponentActivity() {
     private val curveAnalyzer = HeatingCurveAnalyzer()
 
     private var sliderModel = HeatingTemperatureSlider()
+    private var setbackSliderModel = HeatingTemperatureSlider(
+        minTempC = 15.0,
+        maxTempC = 21.0,
+        stepSizeC = 0.5,
+        currentValueC = 17.0
+    )
     private var durationSliderModel = OperationDurationSlider()
+    private var liveSetbackHydrated = false
 
     // Dashboard UI elements
     private lateinit var swipeRefreshLayout: SwipeRefreshLayout
@@ -171,6 +178,8 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var sliderValueBadge: TextView
     private lateinit var tempSeekBar: SeekBar
+    private lateinit var setbackValueBadge: TextView
+    private lateinit var setbackSeekBar: SeekBar
     private lateinit var durationValueBadge: TextView
     private lateinit var durationSeekBar: SeekBar
 
@@ -213,6 +222,7 @@ class MainActivity : ComponentActivity() {
         )
 
         sliderModel = sliderModel.withValue(settingsStore.sliderTempC)
+        setbackSliderModel = setbackSliderModel.withValue(settingsStore.setbackTempC)
         durationSliderModel = durationSliderModel.withHours(settingsStore.targetOperationHours)
 
         BreastNotificationHelper.ensureChannels(this)
@@ -1077,6 +1087,60 @@ class MainActivity : ComponentActivity() {
                 setPadding(0, 0, 0, dp(14))
             })
 
+            // --- Setback (Eco) Temperature Slider Header ---
+            val setbackI18n = BreastI18n.setbackSliderStringsFor(settingsStore.appLanguage)
+            val setbackHeaderRow = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(4), 0, dp(4))
+            }
+            setbackHeaderRow.addView(TextView(this@MainActivity).apply {
+                text = setbackI18n.setbackTargetLabel
+                setTextColor(Color.parseColor(palette.textPrimary))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+                setTypeface(typeface, Typeface.BOLD)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            setbackValueBadge = TextView(this@MainActivity).apply {
+                text = String.format("%.1f °C", setbackSliderModel.snappedTempC)
+                setTextColor(Color.parseColor(palette.accentAmber))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+                setTypeface(typeface, Typeface.BOLD)
+                setPadding(dp(10), dp(3), dp(10), dp(3))
+                background = roundedBg(palette.badgeBg, palette.badgeStroke, cornerDp = 12)
+            }
+            setbackHeaderRow.addView(setbackValueBadge)
+            addView(setbackHeaderRow)
+
+            setbackSeekBar = SeekBar(this@MainActivity).apply {
+                max = setbackSliderModel.totalSteps
+                progress = setbackSliderModel.stepIndexFor(setbackSliderModel.snappedTempC)
+                setPadding(dp(4), dp(6), dp(4), dp(2))
+                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                        val temp = setbackSliderModel.tempForStepIndex(progress)
+                        setbackSliderModel = setbackSliderModel.withValue(temp)
+                        setbackValueBadge.text = String.format("%.1f °C", setbackSliderModel.snappedTempC)
+                    }
+
+                    override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+
+                    override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                        settingsStore.setbackTempC = setbackSliderModel.snappedTempC
+                        settingsStore.setbackTempUserConfigured = true
+                        pushSetbackTemperatureIfAuthenticated()
+                    }
+                })
+            }
+            addView(setbackSeekBar)
+
+            addView(TextView(this@MainActivity).apply {
+                text = setbackI18n.setbackTargetDesc
+                setTextColor(Color.parseColor(palette.textMuted))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setPadding(0, 0, 0, dp(14))
+            })
+
             // --- Runtime Duration Slider Header ---
             val durHeaderRow = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -1338,6 +1402,7 @@ class MainActivity : ComponentActivity() {
 
     private fun saveInputsToSettings() {
         settingsStore.sliderTempC = sliderModel.snappedTempC
+        settingsStore.setbackTempC = setbackSliderModel.snappedTempC
         settingsStore.targetOperationHours = durationSliderModel.snappedHours
         if (::budgetInput.isInitialized) {
             val budgetVal = budgetInput.text?.toString()?.replace(',', '.')?.toDoubleOrNull()
@@ -1452,6 +1517,9 @@ class MainActivity : ComponentActivity() {
             val currentSetpoint = sliderModel.snappedTempC
             val appliedSetpoint = syncState.lastAppliedSliderTempC
             val setpointModified = appliedSetpoint != null && Math.abs(currentSetpoint - appliedSetpoint) >= 0.1
+            val tomorrowAlreadyMatchesTarget = syncState.lastSyncedTomorrowDate == tomorrowStr &&
+                syncState.tomorrowAppliedSliderTempC != null &&
+                Math.abs(currentSetpoint - syncState.tomorrowAppliedSliderTempC) < 0.1
 
             val isMiddayLocked = SwitchProgramScheduler.isMiddayLocked(nowBerlin.hour)
 
@@ -1461,11 +1529,17 @@ class MainActivity : ComponentActivity() {
                 manualAdjustmentBanner.text = "⚠ $hint\n(${i18n.manualAdjustmentDetail})"
                 lastSyncSubText.text = "${String.format(i18n.lastSyncPrefix, lastSyncFormatted)}  •  ⚠ $hint"
             } else if (setpointModified && (syncState.lastSyncedTodayDate != null || syncState.lastSyncedTomorrowDate != null)) {
-                manualAdjustmentBanner.visibility = View.VISIBLE
                 if (isMiddayLocked) {
-                    manualAdjustmentBanner.text = "ℹ Midday lock active (>= 12:00 CET): Today's running schedule is locked (${appliedSetpoint}°C). Target ${currentSetpoint}°C applies to tomorrow. Press 'Sync' to update tomorrow."
-                    lastSyncSubText.text = "Today locked (${appliedSetpoint}°C)  •  Tomorrow target: ${currentSetpoint}°C"
+                    if (tomorrowAlreadyMatchesTarget) {
+                        manualAdjustmentBanner.visibility = View.GONE
+                        lastSyncSubText.text = "Today locked (${appliedSetpoint}°C)  •  Tomorrow scheduled (${currentSetpoint}°C)"
+                    } else {
+                        manualAdjustmentBanner.visibility = View.VISIBLE
+                        manualAdjustmentBanner.text = "ℹ Midday lock active (>= 12:00 CET): Today's running schedule is locked (${appliedSetpoint}°C). Target ${currentSetpoint}°C applies to tomorrow. Press 'Sync' to update tomorrow."
+                        lastSyncSubText.text = "Today locked (${appliedSetpoint}°C)  •  Tomorrow target: ${currentSetpoint}°C"
+                    }
                 } else {
+                    manualAdjustmentBanner.visibility = View.VISIBLE
                     manualAdjustmentBanner.text = "ℹ Target modified (${currentSetpoint}°C vs applied ${appliedSetpoint}°C). Tap 'Sync' to compare & choose schedule."
                     lastSyncSubText.text = "Last schedule sync: $lastSyncFormatted  •  Target modified (${appliedSetpoint}°C -> ${currentSetpoint}°C)"
                 }
@@ -1524,6 +1598,10 @@ class MainActivity : ComponentActivity() {
             }
 
             refreshHeatingCurveAnalysis()
+            if (tokens != null && !settingsStore.setbackTempUserConfigured && !liveSetbackHydrated) {
+                liveSetbackHydrated = true
+                hydrateLiveSetbackTemperatureIfUnconfigured()
+            }
             if (::swipeRefreshLayout.isInitialized) {
                 swipeRefreshLayout.requestLayout()
                 swipeRefreshLayout.invalidate()
@@ -1879,6 +1957,56 @@ class MainActivity : ComponentActivity() {
                 appendLog("Pushed Heating Slider Target Temperature -> ${applied}°C on gateway ${gw.deviceId}")
             }.onFailure { e ->
                 appendLog("Failed to push slider temperature: ${e.message}")
+            }
+        }
+    }
+
+    private fun pushSetbackTemperatureIfAuthenticated() {
+        lifecycleScope.launch {
+            tokenStore.loadTokens() ?: return@launch
+            runCatching {
+                val gw = pointTClient.getGateways().firstOrNull() ?: return@launch
+                val scheduler = SwitchProgramScheduler(settingsStore.buildScheduleConfig())
+                val applied = scheduler.applySetbackTemperatureSliderValue(
+                    pointTClient,
+                    gw.deviceId,
+                    setbackSliderModel.snappedTempC
+                )
+                val setbackI18n = BreastI18n.setbackSliderStringsFor(settingsStore.appLanguage)
+                Toast.makeText(
+                    this@MainActivity,
+                    String.format(setbackI18n.setbackPushedToastFormat, applied),
+                    Toast.LENGTH_SHORT
+                ).show()
+                appendLog("Pushed Setback (Eco) Slider Temperature -> ${applied}°C on gateway ${gw.deviceId}")
+            }.onFailure { e ->
+                appendLog("Failed to push setback slider temperature: ${e.message}")
+            }
+        }
+    }
+
+    private fun hydrateLiveSetbackTemperatureIfUnconfigured() {
+        lifecycleScope.launch {
+            if (settingsStore.setbackTempUserConfigured) return@launch
+            tokenStore.loadTokens() ?: return@launch
+            runCatching {
+                val gw = pointTClient.getGateways().firstOrNull() ?: return@launch
+                val scheduler = SwitchProgramScheduler(settingsStore.buildScheduleConfig())
+                val liveEco = scheduler.fetchHardwareSetbackTempC(pointTClient, gw.deviceId) ?: return@launch
+                if (!settingsStore.setbackTempUserConfigured) {
+                    setbackSliderModel = setbackSliderModel.withValue(liveEco)
+                    settingsStore.setbackTempC = setbackSliderModel.snappedTempC
+                    if (::setbackSeekBar.isInitialized) {
+                        setbackSeekBar.progress = setbackSliderModel.stepIndexFor(setbackSliderModel.snappedTempC)
+                    }
+                    if (::setbackValueBadge.isInitialized) {
+                        setbackValueBadge.text = String.format("%.1f °C", setbackSliderModel.snappedTempC)
+                    }
+                    val setbackI18n = BreastI18n.setbackSliderStringsFor(settingsStore.appLanguage)
+                    appendLog(String.format(setbackI18n.setbackSyncedFromHpFormat, setbackSliderModel.snappedTempC))
+                }
+            }.onFailure { e ->
+                appendLog("Live setback eco hydration skipped: ${e.message}")
             }
         }
     }

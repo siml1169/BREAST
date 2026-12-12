@@ -73,7 +73,10 @@ data class ScheduleSyncState(
     val todayPhysicsBreakdown: String? = null,
     val tomorrowPhysicsBreakdown: String? = null,
     val todayWindowEndMinute: Int? = null,
-    val tomorrowWindowEndMinute: Int? = null
+    val tomorrowWindowEndMinute: Int? = null,
+    val tomorrowAppliedSliderTempC: Double? = null,
+    val tomorrowAppliedOperationHours: Double? = null,
+    val tomorrowAppliedPreferenceId: String? = null
 )
 
 interface ScheduleStateStore {
@@ -165,6 +168,111 @@ class AutoScheduleDaemon(
             return eh * 60 + em
         }
 
+        internal fun formatPlanSummary(
+            plan: DailySwitchSchedulePlan,
+            cfg: SwitchScheduleConfig,
+            holisticConfig: HolisticOptimizationConfig?
+        ): String {
+            val win = plan.sharedWindows.firstOrNull() ?: return "No window scheduled"
+            val sh = win.startMinutes / 60
+            val sm = win.startMinutes % 60
+            val eh = win.endMinutes / 60
+            val em = win.endMinutes % 60
+            val hours = plan.plannedOperationMinutes / 60.0
+            val budgetNote = if (plan.budgetCutMinutes > 0) " (budget-cut -${plan.budgetCutMinutes}m)" else ""
+            val prefTitle = holisticConfig?.preference?.title ?: "Standard Window"
+
+            val setbackLabelTemp = String.format(java.util.Locale.US, "%.1f", cfg.inactiveOffTempC)
+            val isDecoupled = plan.heatingWindows != plan.dhwWindows && plan.dhwWindows.isNotEmpty()
+            val spLines = if (isDecoupled) {
+                val hcLines = plan.heatingSwitchPoints.joinToString("\n") { sp ->
+                    val timeHm = String.format("%02d:%02d", sp.time / 60, sp.time % 60)
+                    val isComfort = sp.setpoint == cfg.heatingOnSetpoint || sp.setpoint.contains("comfort", ignoreCase = true)
+                    val label = if (isComfort) {
+                        "comfort2 @ ${plan.targetHeatingTempC}°C (HEATING ON)"
+                    } else {
+                        "${sp.setpoint} @ ${setbackLabelTemp}°C (SETBACK)"
+                    }
+                    "    ► $timeHm  $label"
+                }
+                val isSunday = plan.dayOfWeekCode == "Su"
+                val dhwLines = plan.dhwSwitchPoints.joinToString("\n") { sp ->
+                    val timeHm = String.format("%02d:%02d", sp.time / 60, sp.time % 60)
+                    val isOn = sp.setpoint == cfg.dhwOnSetpoint || sp.setpoint.equals("low", ignoreCase = true)
+                    val label = if (isOn) {
+                        if (isSunday) "low @ 42°C (Thermal Disinfection 11:30–13:30, Space Heating Eco)"
+                        else "low @ 42°C (DHW ON)"
+                    } else {
+                        "off (STANDBY)"
+                    }
+                    "    ► $timeHm  $label"
+                }
+                "  ► Space Heating (HC1):\n$hcLines\n  ► Hot Water (DHW1):\n$dhwLines"
+            } else {
+                plan.heatingSwitchPoints.joinToString("\n") { sp ->
+                    val timeHm = String.format("%02d:%02d", sp.time / 60, sp.time % 60)
+                    val isComfort = sp.setpoint == cfg.heatingOnSetpoint || sp.setpoint.contains("comfort", ignoreCase = true)
+                    val label = if (isComfort) {
+                        "comfort2 @ ${plan.targetHeatingTempC}°C (HEATING ON)  •  DHW low @ 42°C"
+                    } else {
+                        "${sp.setpoint} @ ${setbackLabelTemp}°C (SETBACK)  •  DHW off"
+                    }
+                    "  ► $timeHm  $label"
+                }
+            }
+
+            val costInfo = if (plan.estimatedDailyTotalCostEuro > plan.estimatedDailyCostEuro + 0.02) {
+                String.format(
+                    java.util.Locale.US,
+                    "Est. %.2f € win (%.2f € 24h)",
+                    plan.estimatedDailyCostEuro,
+                    plan.estimatedDailyTotalCostEuro
+                )
+            } else {
+                String.format(java.util.Locale.US, "Est. %.2f €", plan.estimatedDailyCostEuro)
+            }
+
+            val ecoNote = if (plan.estimatedSetbackHeatingElectricityKwh > 0.1) {
+                String.format(java.util.Locale.US, " + %.1f Eco", plan.estimatedSetbackHeatingElectricityKwh)
+            } else ""
+
+            val modInfo = if (plan.estimatedDhwElectricityKwh > 0.05) {
+                val chKwh = plan.estimatedElectricityKwh
+                val winTotalKwh = chKwh + plan.estimatedDhwElectricityKwh
+                String.format(
+                    java.util.Locale.US,
+                    " (%.1f kWh: %.1f CH + %.1f DHW%s • %.1f kWh 24h @ ~%.0f%% mod)",
+                    winTotalKwh,
+                    chKwh,
+                    plan.estimatedDhwElectricityKwh,
+                    ecoNote,
+                    plan.estimatedDailyTotalElectricityKwh,
+                    plan.estimatedModulationPct
+                )
+            } else if (plan.estimatedDailyTotalElectricityKwh > plan.estimatedElectricityKwh + 0.05) {
+                String.format(
+                    java.util.Locale.US,
+                    " (%.1f kWh win%s • %.1f kWh 24h @ ~%.0f%% mod)",
+                    plan.estimatedElectricityKwh,
+                    ecoNote,
+                    plan.estimatedDailyTotalElectricityKwh,
+                    plan.estimatedModulationPct
+                )
+            } else if (plan.estimatedElectricityKwh > 0.0) {
+                String.format(java.util.Locale.US, " (%.1f kWh @ ~%.0f%% mod)", plan.estimatedElectricityKwh, plan.estimatedModulationPct)
+            } else ""
+
+            return String.format(
+                "%02d:%02d – %02d:%02d  (%.1f h%s)  •  %s\nAvg %.1f ct/kWh gross  •  %s%s  •  Target %.1f °C\nTranslated Switch Points:\n%s",
+                sh, sm, eh, em, hours, budgetNote, prefTitle,
+                win.averageGrossCtPerKwh,
+                costInfo,
+                modInfo,
+                plan.targetHeatingTempC,
+                spLines
+            )
+        }
+
         fun extractEndMinuteFromSignature(sig: String): Int? {
             if (sig.isBlank()) return null
             val parsed = sig.split(";").mapNotNull { part ->
@@ -201,6 +309,7 @@ class AutoScheduleDaemon(
             val nextTodayPhysics: String?
             val nextTodayEndMin: Int?
             var nextTempC = state.lastAppliedSliderTempC
+            var nextHours = state.lastAppliedOperationHours
             var nextPrefId = state.appliedPreferenceId
 
             when {
@@ -209,12 +318,19 @@ class AutoScheduleDaemon(
                     nextTodaySummary = state.todayWindowSummary ?: dbTodayRecord?.summaryText
                     nextTodayPhysics = state.todayPhysicsBreakdown ?: dbTodayRecord?.physicsBreakdown
                     nextTodayEndMin = state.todayWindowEndMinute ?: dbTodayRecord?.endMinute
+                    if (dbTodayRecord != null) {
+                        nextTempC = dbTodayRecord.targetTempC
+                        nextPrefId = dbTodayRecord.preferenceId
+                    }
                 }
                 promotedFromTomorrow -> {
                     nextTodayDate = todayStr
                     nextTodaySummary = state.tomorrowWindowSummary ?: dbTodayRecord?.summaryText
                     nextTodayPhysics = state.tomorrowPhysicsBreakdown ?: dbTodayRecord?.physicsBreakdown
                     nextTodayEndMin = state.tomorrowWindowEndMinute ?: dbTodayRecord?.endMinute
+                    nextTempC = dbTodayRecord?.targetTempC ?: state.tomorrowAppliedSliderTempC ?: state.lastAppliedSliderTempC
+                    nextHours = state.tomorrowAppliedOperationHours ?: state.lastAppliedOperationHours
+                    nextPrefId = dbTodayRecord?.preferenceId ?: state.tomorrowAppliedPreferenceId ?: state.appliedPreferenceId
                 }
                 dbTodayRecord != null -> {
                     nextTodayDate = todayStr
@@ -237,6 +353,9 @@ class AutoScheduleDaemon(
             val nextTomorrowSummary: String?
             val nextTomorrowPhysics: String?
             val nextTomorrowEndMin: Int?
+            val nextTomorrowTempC: Double?
+            val nextTomorrowHours: Double?
+            val nextTomorrowPrefId: String?
 
             when {
                 tomorrowAlreadyCurrent -> {
@@ -244,18 +363,27 @@ class AutoScheduleDaemon(
                     nextTomorrowSummary = state.tomorrowWindowSummary ?: dbTomorrowRecord?.summaryText
                     nextTomorrowPhysics = state.tomorrowPhysicsBreakdown ?: dbTomorrowRecord?.physicsBreakdown
                     nextTomorrowEndMin = state.tomorrowWindowEndMinute ?: dbTomorrowRecord?.endMinute
+                    nextTomorrowTempC = dbTomorrowRecord?.targetTempC ?: state.tomorrowAppliedSliderTempC
+                    nextTomorrowHours = state.tomorrowAppliedOperationHours
+                    nextTomorrowPrefId = dbTomorrowRecord?.preferenceId ?: state.tomorrowAppliedPreferenceId
                 }
                 dbTomorrowRecord != null -> {
                     nextTomorrowDate = tomorrowStr
                     nextTomorrowSummary = dbTomorrowRecord.summaryText
                     nextTomorrowPhysics = dbTomorrowRecord.physicsBreakdown
                     nextTomorrowEndMin = dbTomorrowRecord.endMinute
+                    nextTomorrowTempC = dbTomorrowRecord.targetTempC
+                    nextTomorrowHours = null
+                    nextTomorrowPrefId = dbTomorrowRecord.preferenceId
                 }
                 else -> {
                     nextTomorrowDate = null
                     nextTomorrowSummary = null
                     nextTomorrowPhysics = null
                     nextTomorrowEndMin = null
+                    nextTomorrowTempC = null
+                    nextTomorrowHours = null
+                    nextTomorrowPrefId = null
                 }
             }
 
@@ -263,13 +391,17 @@ class AutoScheduleDaemon(
                 lastSyncedTodayDate = nextTodayDate,
                 lastSyncedTomorrowDate = nextTomorrowDate,
                 lastAppliedSliderTempC = nextTempC,
+                lastAppliedOperationHours = nextHours,
                 todayWindowSummary = nextTodaySummary,
                 tomorrowWindowSummary = nextTomorrowSummary,
                 todayPhysicsBreakdown = nextTodayPhysics,
                 tomorrowPhysicsBreakdown = nextTomorrowPhysics,
                 todayWindowEndMinute = nextTodayEndMin,
                 tomorrowWindowEndMinute = nextTomorrowEndMin,
-                appliedPreferenceId = nextPrefId
+                appliedPreferenceId = nextPrefId,
+                tomorrowAppliedSliderTempC = nextTomorrowTempC,
+                tomorrowAppliedOperationHours = nextTomorrowHours,
+                tomorrowAppliedPreferenceId = nextTomorrowPrefId
             )
         }
     }
@@ -329,7 +461,7 @@ class AutoScheduleDaemon(
         }
 
         val cfg = scheduler.config
-        val currentSignature = "${cfg.targetHeatingTempC}_${cfg.targetOperationHoursPerDay}_${effectiveHolisticConfig?.preference?.id}_${effectiveHolisticConfig?.buildingLossKwPerK}_${effectiveHolisticConfig?.targetDailyRuntimeHours}_${effectiveHolisticConfig?.dailyBudgetEuro}_${cfg.dailyBudgetEuro}"
+        val currentSignature = "${cfg.targetHeatingTempC}_${cfg.inactiveOffTempC}_${cfg.targetOperationHoursPerDay}_${effectiveHolisticConfig?.preference?.id}_${effectiveHolisticConfig?.buildingLossKwPerK}_${effectiveHolisticConfig?.targetDailyRuntimeHours}_${effectiveHolisticConfig?.dailyBudgetEuro}_${cfg.dailyBudgetEuro}_${effectiveHolisticConfig?.eheaterEnabled}_${effectiveHolisticConfig?.eheaterBivalenceTempC}_${effectiveHolisticConfig?.eheaterMaxPowerWithCompKw}_${effectiveHolisticConfig?.eheaterDelayKMin}"
         val settingsChanged = state.lastAppliedSettingsSignature != currentSignature
 
         // If a manual adjustment was previously detected on the heat pump, pause background runs until resolved in foreground
@@ -861,6 +993,26 @@ class AutoScheduleDaemon(
             ?: if (state.lastSyncedTomorrowDate == tomorrowStr) state.tomorrowWindowEndMinute
             else null
 
+        val effectiveTomorrowAppliedTemp = effectiveTomorrowPlan?.targetHeatingTempC
+            ?: if (state.lastSyncedTomorrowDate == tomorrowStr) state.tomorrowAppliedSliderTempC
+            else null
+
+        val effectiveTomorrowAppliedHours = if (effectiveTomorrowPlan != null) {
+            cfg.targetOperationHoursPerDay
+        } else if (state.lastSyncedTomorrowDate == tomorrowStr) {
+            state.tomorrowAppliedOperationHours
+        } else {
+            null
+        }
+
+        val effectiveTomorrowAppliedPrefId = if (effectiveTomorrowPlan != null) {
+            effectiveHolisticConfig?.preference?.id ?: state.tomorrowAppliedPreferenceId
+        } else if (state.lastSyncedTomorrowDate == tomorrowStr) {
+            state.tomorrowAppliedPreferenceId
+        } else {
+            null
+        }
+
         val keepManualFlag = state.manualAdjustmentDetected &&
             pendingChallenges.any { it.currentSource == CurrentScheduleSource.MANUAL_OVERRIDE }
 
@@ -882,8 +1034,11 @@ class AutoScheduleDaemon(
             appliedScheduleNote = appliedNote,
             manualAdjustmentDetected = keepManualFlag,
             manualAdjustmentHint = if (keepManualFlag) state.manualAdjustmentHint else null,
-            lastAppliedSettingsSignature = if (syncedPlans.isNotEmpty() && !todayWasProtectedOrKept) currentSignature else state.lastAppliedSettingsSignature,
-            appliedPreferenceId = effectiveAppliedPreferenceId
+            lastAppliedSettingsSignature = if (syncedPlans.isNotEmpty() && (!todayWasProtectedOrKept || effectiveTomorrowPlan != null)) currentSignature else state.lastAppliedSettingsSignature,
+            appliedPreferenceId = effectiveAppliedPreferenceId,
+            tomorrowAppliedSliderTempC = effectiveTomorrowAppliedTemp,
+            tomorrowAppliedOperationHours = effectiveTomorrowAppliedHours,
+            tomorrowAppliedPreferenceId = effectiveTomorrowAppliedPrefId
         )
         stateStore.saveState(newState)
 
@@ -1097,104 +1252,6 @@ class AutoScheduleDaemon(
             status = EnforcedScheduleRecord.STATUS_ENFORCED,
             summaryText = summary,
             physicsBreakdown = plan.physicsBreakdown
-        )
-    }
-
-    private fun formatPlanSummary(
-        plan: DailySwitchSchedulePlan,
-        cfg: SwitchScheduleConfig,
-        holisticConfig: HolisticOptimizationConfig?
-    ): String {
-        val win = plan.sharedWindows.firstOrNull() ?: return "No window scheduled"
-        val sh = win.startMinutes / 60
-        val sm = win.startMinutes % 60
-        val eh = win.endMinutes / 60
-        val em = win.endMinutes % 60
-        val hours = plan.plannedOperationMinutes / 60.0
-        val budgetNote = if (plan.budgetCutMinutes > 0) " (budget-cut -${plan.budgetCutMinutes}m)" else ""
-        val prefTitle = holisticConfig?.preference?.title ?: "Standard Window"
-
-        val isDecoupled = plan.heatingWindows != plan.dhwWindows && plan.dhwWindows.isNotEmpty()
-        val spLines = if (isDecoupled) {
-            val hcLines = plan.heatingSwitchPoints.joinToString("\n") { sp ->
-                val timeHm = String.format("%02d:%02d", sp.time / 60, sp.time % 60)
-                val isComfort = sp.setpoint == cfg.heatingOnSetpoint || sp.setpoint.contains("comfort", ignoreCase = true)
-                val label = if (isComfort) {
-                    "comfort2 @ ${plan.targetHeatingTempC}°C (HEATING ON)"
-                } else {
-                    "${sp.setpoint} @ 17.0°C (SETBACK)"
-                }
-                "    ► $timeHm  $label"
-            }
-            val isSunday = plan.dayOfWeekCode == "Su"
-            val dhwLines = plan.dhwSwitchPoints.joinToString("\n") { sp ->
-                val timeHm = String.format("%02d:%02d", sp.time / 60, sp.time % 60)
-                val isOn = sp.setpoint == cfg.dhwOnSetpoint || sp.setpoint.equals("low", ignoreCase = true)
-                val label = if (isOn) {
-                    if (isSunday) "low @ 42°C (Thermal Disinfection 11:30–13:30, Space Heating Eco)"
-                    else "low @ 42°C (DHW ON)"
-                } else {
-                    "off (STANDBY)"
-                }
-                "    ► $timeHm  $label"
-            }
-            "  ► Space Heating (HC1):\n$hcLines\n  ► Hot Water (DHW1):\n$dhwLines"
-        } else {
-            plan.heatingSwitchPoints.joinToString("\n") { sp ->
-                val timeHm = String.format("%02d:%02d", sp.time / 60, sp.time % 60)
-                val isComfort = sp.setpoint == cfg.heatingOnSetpoint || sp.setpoint.contains("comfort", ignoreCase = true)
-                val label = if (isComfort) {
-                    "comfort2 @ ${plan.targetHeatingTempC}°C (HEATING ON)  •  DHW low @ 42°C"
-                } else {
-                    "${sp.setpoint} @ 17.0°C (SETBACK)  •  DHW off"
-                }
-                "  ► $timeHm  $label"
-            }
-        }
-
-        val costInfo = if (plan.estimatedDailyTotalCostEuro > plan.estimatedDailyCostEuro + 0.02) {
-            String.format(
-                java.util.Locale.US,
-                "Est. %.2f € win (%.2f € 24h)",
-                plan.estimatedDailyCostEuro,
-                plan.estimatedDailyTotalCostEuro
-            )
-        } else {
-            String.format(java.util.Locale.US, "Est. %.2f €", plan.estimatedDailyCostEuro)
-        }
-
-        val modInfo = if (plan.estimatedDhwElectricityKwh > 0.05) {
-            val chKwh = plan.estimatedElectricityKwh
-            val winTotalKwh = chKwh + plan.estimatedDhwElectricityKwh
-            String.format(
-                java.util.Locale.US,
-                " (%.1f kWh: %.1f CH + %.1f DHW • %.1f kWh 24h @ ~%.0f%% mod)",
-                winTotalKwh,
-                chKwh,
-                plan.estimatedDhwElectricityKwh,
-                plan.estimatedDailyTotalElectricityKwh,
-                plan.estimatedModulationPct
-            )
-        } else if (plan.estimatedDailyTotalElectricityKwh > plan.estimatedElectricityKwh + 0.05) {
-            String.format(
-                java.util.Locale.US,
-                " (%.1f kWh win • %.1f kWh 24h @ ~%.0f%% mod)",
-                plan.estimatedElectricityKwh,
-                plan.estimatedDailyTotalElectricityKwh,
-                plan.estimatedModulationPct
-            )
-        } else if (plan.estimatedElectricityKwh > 0.0) {
-            String.format(java.util.Locale.US, " (%.1f kWh @ ~%.0f%% mod)", plan.estimatedElectricityKwh, plan.estimatedModulationPct)
-        } else ""
-
-        return String.format(
-            "%02d:%02d – %02d:%02d  (%.1f h%s)  •  %s\nAvg %.1f ct/kWh gross  •  %s%s  •  Target %.1f °C\nTranslated Switch Points:\n%s",
-            sh, sm, eh, em, hours, budgetNote, prefTitle,
-            win.averageGrossCtPerKwh,
-            costInfo,
-            modInfo,
-            plan.targetHeatingTempC,
-            spLines
         )
     }
 

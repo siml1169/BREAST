@@ -17,6 +17,15 @@ data class ScheduleSimulationResult(
     val windowCostEuro: Double = 0.0,
     val dhwElectricityKwh: Double = 0.0,
     val dhwCostEuro: Double = 0.0,
+    val setbackHeatingElectricityKwh: Double = 0.0,
+    val setbackHeatingCostEuro: Double = 0.0,
+    val setbackStandbyElectricityKwh: Double = 0.0,
+    val setbackStandbyCostEuro: Double = 0.0,
+    val setbackActiveMinutes: Int = 0,
+    val setbackCycleStartsCount: Int = 0,
+    val eheaterElectricityKwh: Double = 0.0,
+    val eheaterCostEuro: Double = 0.0,
+    val eheaterMinutes: Int = 0,
     val activeCompressorMinutes: Int,
     val cycleStartsCount: Int,
     val averageActivePowerKw: Double,
@@ -38,7 +47,9 @@ data class SimulatedSlotMetrics(
     val modulationPct: Double,
     val electricalPowerKw: Double,
     val electricityKwh: Double,
-    val slotCostEuro: Double
+    val slotCostEuro: Double,
+    val isEheaterActive: Boolean = false,
+    val isSetbackHeatingActive: Boolean = false
 )
 
 /**
@@ -73,8 +84,23 @@ class ControlUnitSimulator(
     val ratedMaxElecPowerKw: Double = 1.84,
     val minElecPowerKw: Double = 0.25,
     val maxElecPowerKw: Double = 2.40,
-    val estimatedElectricalPowerKw: Double? = null
+    val estimatedElectricalPowerKw: Double? = null,
+    val eheaterEnabled: Boolean = true,
+    val eheaterStagePowerKw: Double = 3.0,
+    val eheaterMaxOutdoorTempC: Double = 0.0,
+    val eheaterTriggerDelayMinutes: Int = 90
 ) {
+    /**
+     * Models ambient air-density capacity loss below +2°C plus freezing-fog evaporator icing/defrost
+     * derating centered at -0.5°C ([-2.25°C, +1.25°C]). Above +2°C returns 1.0 (no derating).
+     */
+    fun computeCompressorThermalDerating(outdoorTempC: Double): Double {
+        if (outdoorTempC >= 2.0) return 1.0
+        val ambientFactor = (1.0 - max(0.0, 2.0 - outdoorTempC) * 0.025).coerceIn(0.60, 1.0)
+        val icingProximity = max(0.0, 1.0 - kotlin.math.abs(outdoorTempC + 0.5) / 1.75)
+        val icingFactor = 1.0 - 0.18 * icingProximity
+        return (ambientFactor * icingFactor).coerceIn(0.50, 1.0)
+    }
     /**
      * Calculates the target return temperature according to the Bosch HPC 410 heating curve.
      * Flow temperature is determined by room setpoint, outdoor temperature, and curve slope.
@@ -91,6 +117,15 @@ class ControlUnitSimulator(
     fun predictModulationPct(outdoorTempC: Double): Double {
         val raw = calibratedModAt10C + calibratedModSlopePerK * (10.0 - outdoorTempC)
         return raw.coerceIn(20.0, 100.0)
+    }
+
+    /**
+     * Predicts part-load compressor modulation during setback (`eco`) maintenance cruising.
+     * Empirically calibrated from 21 days of Bosch HPC 410 telemetry (Nov 20 - Dec 10):
+     * setback maintenance cruises at ~48% of comfort ramp modulation, clamped to [28%, 65%].
+     */
+    fun predictSetbackModulationPct(outdoorTempC: Double): Double {
+        return (predictModulationPct(outdoorTempC) * 0.48).coerceIn(28.0, 65.0)
     }
 
     /**
@@ -162,13 +197,24 @@ class ControlUnitSimulator(
         }
         var currentReturnT = initialReturnTempC ?: defaultInitialReturn
         var compressorActive = false
+        var setbackCompressorActive = false
         var cycleStartsCount = 0
+        var setbackCycleStartsCount = 0
         var totalElectricityKwh = 0.0
         var totalCostEuro = 0.0
         var windowElectricityKwh = 0.0
         var windowCostEuro = 0.0
         var dhwElecKwh = 0.0
         var dhwCostEuro = 0.0
+        var setbackHeatingElecKwh = 0.0
+        var setbackHeatingCostEuro = 0.0
+        var setbackStandbyElecKwh = 0.0
+        var setbackStandbyCostEuro = 0.0
+        var setbackActiveMinutes = 0
+        var eheaterElecKwh = 0.0
+        var eheaterCostEuro = 0.0
+        var eheaterMinutes = 0
+        var saturatedSubZeroMinutes = 0
         var activeMinutes = 0
         var sumActiveMod = 0.0
         var sumActivePower = 0.0
@@ -194,9 +240,12 @@ class ControlUnitSimulator(
             val thermalSatisfied = targetDailyThermalEnergyNeedKwh != null && accumulatedThermalKwh >= targetDailyThermalEnergyNeedKwh
 
             val modPct: Double
-            val thermalKw: Double
-            val elecPowerKw: Double
+            var thermalKw: Double
+            var elecPowerKw: Double
             val slotCompressorActive: Boolean
+            var slotSetbackHeatingActive = false
+            var slotEheaterActive = false
+            var slotEheaterPowerKw = 0.0
 
             if (isDhwSlot) {
                 // Single-compressor 3-way diverter valve switched to DHW cylinder:
@@ -206,21 +255,57 @@ class ControlUnitSimulator(
                 thermalKw = 0.0
                 slotCompressorActive = false
                 compressorActive = false
-            } else {
-                // Closed-loop control unit hysteresis switching logic for Space Heating
-                if (!isComfort) {
-                    // Outside scheduled comfort window, heat pump is in setback (compressor OFF)
-                    compressorActive = false
+                setbackCompressorActive = false
+                saturatedSubZeroMinutes = 0
+            } else if (!isComfort) {
+                // Closed-loop setback (eco) hysteresis switching logic:
+                // Bosch HPC 410 continues regulating return temperature against the lowered eco
+                // heating curve (e.g. 19.5°C -> ~23.5°C return @ 7°C outdoor), waking the inverter
+                // at low part-load modulation (~28-48%) whenever the screed drops below cut-in.
+                compressorActive = false
+                saturatedSubZeroMinutes = 0
+                if (!setbackCompressorActive) {
+                    if (currentReturnT <= (targetReturnT - cutInHysteresisK) && needMoreHeat) {
+                        setbackCompressorActive = true
+                        setbackCycleStartsCount++
+                    }
                 } else {
-                    if (!compressorActive) {
-                        if (currentReturnT <= (targetReturnT - cutInHysteresisK) && needMoreHeat) {
-                            compressorActive = true
-                            cycleStartsCount++
-                        }
-                    } else {
-                        if (currentReturnT >= (targetReturnT + cutOutHysteresisK) || thermalSatisfied) {
-                            compressorActive = false
-                        }
+                    if (currentReturnT >= (targetReturnT + cutOutHysteresisK) || thermalSatisfied) {
+                        setbackCompressorActive = false
+                    }
+                }
+
+                slotCompressorActive = false
+                slotSetbackHeatingActive = setbackCompressorActive
+                if (setbackCompressorActive) {
+                    modPct = predictSetbackModulationPct(outdoorT)
+                    elecPowerKw = predictElectricalPowerKw(modPct, outdoorT)
+                    val derating = computeCompressorThermalDerating(outdoorT)
+                    // Daytime/setback cruising runs outside Silent Mode cap: derive thermal output
+                    // from physical compressor electrical input × reciprocal Carnot COP × derating.
+                    val setbackFlowT = targetReturnT + 4.5
+                    val liftK = max(4.0, setbackFlowT - outdoorT)
+                    val setbackCop = (1.0 / (0.00542 * liftK + 0.060)).coerceIn(1.8, 8.5)
+                    val ratedCompKw = max(0.15, (modPct / 100.0) * ratedMaxElecPowerKw)
+                    thermalKw = ratedCompKw * setbackCop * derating
+                    setbackActiveMinutes += rasterMinutes
+                    accumulatedThermalKwh += thermalKw * rasterH
+                } else {
+                    modPct = 0.0
+                    thermalKw = 0.0
+                    elecPowerKw = standbyPowerKw
+                }
+            } else {
+                // Closed-loop control unit hysteresis switching logic for Comfort Space Heating
+                setbackCompressorActive = false
+                if (!compressorActive) {
+                    if (currentReturnT <= (targetReturnT - cutInHysteresisK) && needMoreHeat) {
+                        compressorActive = true
+                        cycleStartsCount++
+                    }
+                } else {
+                    if (currentReturnT >= (targetReturnT + cutOutHysteresisK) || thermalSatisfied) {
+                        compressorActive = false
                     }
                 }
 
@@ -228,16 +313,45 @@ class ControlUnitSimulator(
                 if (compressorActive) {
                     modPct = predictModulationPct(outdoorT)
                     elecPowerKw = predictElectricalPowerKw(modPct, outdoorT)
-                    thermalKw = (modPct / 100.0) * nominalThermalKw
+                    val derating = computeCompressorThermalDerating(outdoorT)
+                    thermalKw = (modPct / 100.0) * nominalThermalKw * derating
                     activeMinutes += rasterMinutes
                     sumActiveMod += modPct
                     sumActivePower += elecPowerKw
                     activeSlotCount++
+
+                    // Bosch HPC 410 Zuheizer (eHeater Stage 1) saturation integral model:
+                    // When compressor is pinned >= 95% in sub-zero air (<= eheaterMaxOutdoorTempC)
+                    // and cannot close the return deficit within eheaterTriggerDelayMinutes, Stage 1
+                    // immersion heater (+3.0 kW @ COP 1.0) engages until the deficit clears.
+                    val returnDeficitK = targetReturnT - currentReturnT
+                    if (eheaterEnabled && modPct >= 95.0 && outdoorT <= eheaterMaxOutdoorTempC && returnDeficitK > 0.8) {
+                        saturatedSubZeroMinutes += rasterMinutes
+                    } else if (outdoorT > eheaterMaxOutdoorTempC + 0.5 || returnDeficitK <= 0.3) {
+                        saturatedSubZeroMinutes = 0
+                    }
+
+                    if (eheaterEnabled &&
+                        saturatedSubZeroMinutes >= eheaterTriggerDelayMinutes &&
+                        outdoorT <= eheaterMaxOutdoorTempC &&
+                        returnDeficitK > 0.5
+                    ) {
+                        slotEheaterActive = true
+                        slotEheaterPowerKw = eheaterStagePowerKw
+                        elecPowerKw += slotEheaterPowerKw
+                        thermalKw += slotEheaterPowerKw // Pure resistive COP = 1.0
+                        val ehSlotKwh = slotEheaterPowerKw * rasterH
+                        eheaterElecKwh += ehSlotKwh
+                        eheaterCostEuro += ehSlotKwh * (grossCt / 100.0)
+                        eheaterMinutes += rasterMinutes
+                    }
+
                     accumulatedThermalKwh += thermalKw * rasterH
                 } else {
                     modPct = 0.0
                     thermalKw = 0.0
-                    elecPowerKw = if (isComfort) parasiticBaselinePowerKw else standbyPowerKw
+                    elecPowerKw = parasiticBaselinePowerKw
+                    saturatedSubZeroMinutes = 0
                 }
             }
 
@@ -252,6 +366,12 @@ class ControlUnitSimulator(
             } else if (isComfort) {
                 windowElectricityKwh += slotKwh
                 windowCostEuro += slotCostEuro
+            } else if (slotSetbackHeatingActive) {
+                setbackHeatingElecKwh += slotKwh
+                setbackHeatingCostEuro += slotCostEuro
+            } else {
+                setbackStandbyElecKwh += slotKwh
+                setbackStandbyCostEuro += slotCostEuro
             }
 
             // 2R2C State-Space Coupled Capacitance & Building Heat Loss ODE
@@ -279,11 +399,13 @@ class ControlUnitSimulator(
                     outdoorTempC = outdoorT,
                     targetReturnTempC = targetReturnT,
                     returnTempC = currentReturnT,
-                    isCompressorActive = slotCompressorActive || isDhwSlot,
+                    isCompressorActive = slotCompressorActive || slotSetbackHeatingActive || isDhwSlot,
                     modulationPct = modPct,
                     electricalPowerKw = elecPowerKw,
                     electricityKwh = slotKwh,
-                    slotCostEuro = slotCostEuro
+                    slotCostEuro = slotCostEuro,
+                    isEheaterActive = slotEheaterActive,
+                    isSetbackHeatingActive = slotSetbackHeatingActive
                 )
             )
         }
@@ -299,6 +421,15 @@ class ControlUnitSimulator(
             windowCostEuro = windowCostEuro,
             dhwElectricityKwh = dhwElecKwh,
             dhwCostEuro = dhwCostEuro,
+            setbackHeatingElectricityKwh = setbackHeatingElecKwh,
+            setbackHeatingCostEuro = setbackHeatingCostEuro,
+            setbackStandbyElectricityKwh = setbackStandbyElecKwh,
+            setbackStandbyCostEuro = setbackStandbyCostEuro,
+            setbackActiveMinutes = setbackActiveMinutes,
+            setbackCycleStartsCount = setbackCycleStartsCount,
+            eheaterElectricityKwh = eheaterElecKwh,
+            eheaterCostEuro = eheaterCostEuro,
+            eheaterMinutes = eheaterMinutes,
             activeCompressorMinutes = activeMinutes,
             cycleStartsCount = cycleStartsCount,
             averageActivePowerKw = avgActivePower,

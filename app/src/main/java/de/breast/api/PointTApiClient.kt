@@ -84,7 +84,7 @@ data class SwitchProgramResource(
     val id: String,
     val type: String = "switchProgram",
     val maxNbOfSwitchPoints: Int = 42,
-    val maxNbOfSwitchPointsPerDay: Int = 6,
+    val maxNbOfSwitchPointsPerDay: Int = 2,
     val switchPointTimeRaster: Int = 15,
     val writeable: Int = 1,
     val setpointProperty: ResourceReference? = null,

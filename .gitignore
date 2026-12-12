@@ -11,3 +11,7 @@ gateway_resources_dump.json
 __pycache__/
 *.pyc
 scratch/
+*.local.md
+*.local.html
+docs/breast_epex_tariff_simulator.html
+data/imsys/
