@@ -96,7 +96,9 @@ Crucially, **many intermediate `refEnum` containers return `HTTP 403` even when 
 | `/heatSources/actualHeatDemand` | `arrayData` | RO | `""`, `ch`, `dhw`, `frost` | Demand source(s); `frost` can appear during cold setback runs |
 | `/heatSources/chStatus` | `stringValue` | RO | `off`, `on` | Space heating circulation/status |
 | `/heatSources/numberOfStarts` | `floatValue` | RO | Total count | Cumulative compressor starts (useful for cycling/longevity tracking) |
-| `/heatSources/hs1/numberOfStarts`, `/heatSources/hs1/workingTime` | `emonValue` | RO | Structured counters | Heat-source-level counters |
+| `/heatSources/hs1/numberOfStarts` | `emonValue` | RO | `[{"ch":N},{"dhw":N},{"cooling":N},{"total":N}]` | Per-domain compressor start counters (CH vs. DHW vs. total) |
+| `/heatSources/hs1/workingTime` | `emonValue` | RO | `unit="s"`, `[{"ch":S},{"dhw":S},{"cooling":S},{"total":S}]` | Per-domain compressor runtime in seconds (divide by `3600` for hours) |
+| `/heatSources/workingTime/totalSystem` | `floatValue` | RO | `s` | Total system runtime in seconds |
 | `/heatSources/hs1/type`, `/heatSources/hs1/heatPumpType` | `stringValue` | RO | `Heatpump`, `air_water` | Appliance classification |
 | `/heatSources/standbyMode` | `stringValue` | RO | `off`, `on` | Heat-source standby state |
 | `/heatSources/emStatus` | `stringValue` | RO | `notConnected`, `inactive`, `activeCh`, `activeDhw` | External energy manager status |
@@ -107,8 +109,11 @@ Crucially, **many intermediate `refEnum` containers return `HTTP 403` even when 
 
 | Path | Type | Access | Values / Range | Notes |
 | :--- | :--- | :---: | :--- | :--- |
-| `/holidayMode/activeModes` | `arrayData` | RO | `[""]` when inactive; `["hm1"]`..`["hm5"]` when active | **Primary K30 Holiday Mode detector** (active while a vacation window is running; `hc1/operationMode` stays `"auto"` during holidays!) |
+| `/holidayMode/activeModes` | `arrayData` | RO | `[""]` when inactive; `["hm1"]`..`["hm5"]` when active | **Active K30 Holiday Mode flag** (`hc1/operationMode` stays `"auto"` during holidays) |
+| `/holidayMode/list` | `holidayModeArray` | RO | Array of `{id, startDate, endDate, heatingMode, fixTemperature, dhwMode, assignedTo}` | **Full K30 Holiday schedule list** (upcoming & active vacation periods with exact `YYYY-MM-DD` bounds and setpoints) |
+| `/holidayMode/configuration` | `configData` | RO | `heatingMode`: `FIX_TEMPERATURE`/`OFF`; `dhwMode`: `SATURDAY`/`OFF`/`OFF_TD`; `fixTemperature`: `5.0..30.0 °C`; `assignedTo`: `hc1`/`dhw1` | Allowed options & bounds for K30 holiday periods |
 | `/system/silentMode/enabled` | `stringValue` | **RW** | `off`, `auto`, `on` | Outdoor unit silent mode (parent `/system/silentMode` is `403`) |
+| `/system/silentMode/startTime`, `/system/silentMode/stopTime` | `integerValue` | **RW** | `0..1425 mins` (step `15`) | Scheduled silent-mode window start/stop (minutes from midnight) |
 | `/system/sensors/temperatures/outdoor_t1` | `floatValue` | RO | `°C` | Outdoor temperature sensor (`T1`) |
 | `/system/globalSeasonOptimizer/currentMode` | `stringValue` | RO | `off`, `heating`, `cooling` | Global season optimizer state |
 | `/system/variableTariff/supportStatus` | `arrayData` | RO | `not_supported`, `vta_gateway`, `in_evaluation`, `blocked` | Bosch native variable-tariff capability |
@@ -121,21 +126,23 @@ Crucially, **many intermediate `refEnum` containers return `HTTP 403` even when 
 
 ## 3. Holiday Mode Findings & Open-Source Cross-Reference
 
-Cross-referencing 10 open-source Bosch/Buderus/IVT repositories (`serbanb11/homecom_alt`, `serbanb11/bosch-homecom-hass`, `bosch-thermostat/bosch-thermostat-client-python`, `BassXT/buderus`, `ebertmi/mybuderus-ha`, `matthewholm/ivt-aero-pointt-discovery`, `chrisahx/homecom-cli`, `CaseyRo/ha_bosch`, `GrayTheZebra/ioBroker.bosch-homecom`, and `garnser/home-assistant-ivt_anywhere2`):
+Cross-referencing 10 open-source Bosch/Buderus/IVT repositories (`serbanb11/homecom_alt`, `serbanb11/bosch-homecom-hass`, `bosch-thermostat/bosch-thermostat-client-python`, `BassXT/buderus`, `ebertmi/mybuderus-ha`, `matthewholm/ivt-aero-pointt-discovery`, `chrisahx/homecom-cli`, `CaseyRo/ha_bosch`, `GrayTheZebra/ioBroker.bosch-homecom`, and `garnser/home-assistant-ivt_anywhere2`) plus offline REST path inspection of HomeCom Easy:
 
-1. **Active-state detection works live:** `/holidayMode/activeModes` returns `HTTP 200` on K30 RF (`values: [""]` when inactive, `["hm1"]`..`["hm5"]` when a holiday slot is active).
-2. **Holiday schedule details (`startStop`, holiday setpoint, dates) are NOT exposed on standard K30 PointT paths:**
+1. **Full K30 Holiday Schedule API (Live-Verified `HTTP 200`):**
+   - `/holidayMode/list` (`type: "holidayModeArray"`, `writeable: 0`) returns every configured holiday period with exact `id`, `startDate`, `endDate`, `heatingMode`, `fixTemperature`, `dhwMode`, and `assignedTo`.
+   - `/holidayMode/configuration` (`type: "configData"`, `writeable: 0`) exposes allowed options: `heatingMode ∈ [FIX_TEMPERATURE, OFF]`, `dhwMode ∈ [SATURDAY, OFF, OFF_TD]` (where `OFF_TD` keeps thermal disinfection active while regular DHW is off), `fixTemperature ∈ [5.0..30.0 °C]`, and `assignedTo ∈ [hc1, dhw1]`.
+   - `/holidayMode/activeModes` (`type: "arrayData"`, `writeable: 0`) reports `[""]` when inactive and `["hm1"]`..`["hm5"]` when a holiday slot is actively running.
+2. **Legacy / Blocked Holiday Paths (Do NOT Use on K30):**
    - `HTTP 403` (blocked by cloud ACL): `/holidayMode`, `/holidayMode/hm1`, `/holidayMode/hm1/startStop`, `/heatingCircuits/hc1/holidayModes`, `/dhwCircuits/dhw1/holidayModes`
    - `HTTP 404` (not present on K30/HPC410): `/system/holidayModes`, `/system/holidayMode`, `/heatingCircuits/hc1/holidayMode/activated`, `/dhwCircuits/dhw1/holidayMode/activated`, `/system/awayMode/enabled` (CT200-only)
-   - No open-source PointT integration currently reads or edits K30 holiday date schedules via the cloud API.
-3. **Why `/holidayMode/activeModes` matters for external schedulers (BREAST):** As confirmed in `bosch-homecom-hass#82`, during an active Bosch Holiday Mode, `hc1/operationMode` continues reporting `"auto"` and `dhw1/operationMode` continues reporting `"ownprogram"`. Polling `/holidayMode/activeModes` lets BREAST cleanly pause background schedule writes while the user is on vacation and auto-resume once the holiday ends.
+3. **Why Holiday Detection Matters for External Schedulers (BREAST):** As confirmed in `bosch-homecom-hass#82`, during an active Bosch Holiday Mode, `hc1/operationMode` continues reporting `"auto"` and `dhw1/operationMode` continues reporting `"ownprogram"`. Polling `/holidayMode/activeModes` (and `/holidayMode/list` for upcoming dates) lets BREAST cleanly pause background schedule writes before/during a vacation and auto-resume once the holiday ends.
 
 ---
 
 ## 4. Notable Blocked (`403`) or Unsupported (`404`) Paths on `K30RF_v1`
 
 - **Cloud-ACL blocked (`HTTP 403`):** `/heatingCircuits/hc1/heatCurve`, `/heatingCircuits/hc1/roomTempOffset`, `/system/dampedOutdoorTemp`, `/system/minOutdoorTemp`, `/system/powerConstraints`, `/system/powerLimitation`, `/system/components`, `/system/switchPrograms`, `/heatSources/smartGridMode`, `/heatSources/pumpCirculationSpeed`, `/heatSources/currentSupplySetpoint`, `/heatSources/nominalCHPower`, `/heatSources/sensors`, `/dhwCircuits/dhw1/circulationPump`, `/dhwCircuits/dhw1/tdsetPoint`, `/dhwCircuits/dhw1/tdrunningStatus`, `/gateway/query`.
-- **Unsupported on HPC 410 / K30 RF (`HTTP 404`):** `/heatSources/compressor/powerElecActual`, `/heatSources/eHeater/powerElecActual`, `/heatSources/systemPressure`, `/heatSources/hs1/operationHours`, `/heatSources/currentEmergencyMode`, `/heatingCircuits/hc1/boostMode`, `/system/seasonOptimizer/mode`.
+- **Unsupported on HPC 410 / K30 RF (`HTTP 404`):** `/heatSources/hs1/defrostActive` *(use `/heatSources/hs1/refrigerant/status` instead)*, `/heatSources/hs1/activefailure`, `/heatSources/hs1/failurelist`, `/heatSources/compressor/powerElecActual`, `/heatSources/eHeater/powerElecActual`, `/heatSources/systemPressure`, `/heatSources/hs1/operationHours` *(use `/heatSources/hs1/workingTime` instead)*, `/heatSources/currentEmergencyMode`, `/heatingCircuits/hc1/boostMode`, `/heatingCircuits/hc1/setpointOptimization`, `/heatingCircuits/hc1/awayTemperature`, `/system/seasonOptimizer/mode`, `/system/silentMode/powerReduction`, `/system/powerGuard/active`, `/system/sensors/temperatures/supply_t1_setpoint`.
 
 ---
 
