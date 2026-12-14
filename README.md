@@ -6,7 +6,7 @@
 
 *Languages / Sprachen / 语言: **English** | [Deutsch](README_DE.md) | [中文](README_ZH.md)*
 
-[![Build Status](https://img.shields.io/badge/Build-Passing%20(124%2F124%20tests)-brightgreen.svg)]()
+[![Build Status](https://img.shields.io/badge/Build-Passing%20(125%2F125%20tests)-brightgreen.svg)]()
 [![Platform](https://img.shields.io/badge/Platform-Android%2014%2B%20%28API%2026%E2%80%9335%29-blue.svg)]()
 [![Dev Environment](https://img.shields.io/badge/Dev%20Environment-Bosch%20Compress%207400i%20AW-orange.svg)]()
 [![Dev Gateway](https://img.shields.io/badge/Dev%20Gateway-Bosch%20Connect--Key%20K30%20RF-purple.svg)]()
@@ -165,7 +165,7 @@ beautiful-heisenberg/
 │   ├── HPC410_KNOWLEDGE_BASE.md             # Bosch HPC 410 & Compress 7400i AW manual technical reference
 │   ├── POSTMORTEM.md                        # Reverse engineering discoveries & root causes
 │   ├── PROJECT_STATUS.md                    # Current feature matrix and roadmap status
-│   └── TESTS.md                             # Complete catalog of all 124 automated unit tests
+│   └── TESTS.md                             # Complete catalog of all 125 automated unit tests
 ├── scripts/
 │   ├── analysis/                            # Offline inspection of telemetry DBs & PointT recordings
 │   ├── simulation/                          # Optimizer simulations & ad-hoc regression scripts
@@ -188,7 +188,7 @@ beautiful-heisenberg/
 * **Android Gradle Plugin:** `9.3.3`
 * **Kotlin:** `2.2.10`
 * **Target SDK:** Android 35 (`compileSdk = 35`, `minSdk = 26`)
-* **Unit Tests:** **124 / 124 Passing** (see [docs/TESTS.md](docs/TESTS.md))
+* **Unit Tests:** **125 / 125 Passing** (see [docs/TESTS.md](docs/TESTS.md))
 
 ### Running Unit Tests Locally
 Run unit tests from the project root:

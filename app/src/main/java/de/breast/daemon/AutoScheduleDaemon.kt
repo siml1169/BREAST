@@ -134,7 +134,8 @@ private data class LiveHpSnapshot(
     val offSetpoint: String,
     val operationMode: String?,
     val comfortTempC: Double?,
-    val signaturesByDay: Map<String, String>
+    val signaturesByDay: Map<String, String>,
+    val activeHolidayMode: de.breast.api.HolidayModeStatus? = null
 )
 
 private data class TargetEvaluationResult(
@@ -693,7 +694,7 @@ class AutoScheduleDaemon(
 
         // Inspect live Bosch HP schedule so we can detect manual adjustments AND compare against DB
         val liveHpSnapshot = if (!isDryRunEffective) {
-            runCatching { inspectLiveHpSnapshot(gatewayId) }.getOrNull()
+            runCatching { inspectLiveHpSnapshot(gatewayId, today) }.getOrNull()
         } else null
 
         // Reconcile half-runtime lock against live HP if DB/state didn't know about a running HP window
@@ -776,8 +777,22 @@ class AutoScheduleDaemon(
                 plansToSync.add(tomorrowPlan)
             }
 
-            // Background safety: verify HP hasn't been manually modified externally before pushing
+            // Background safety: verify HP isn't in Bosch Holiday/Vacation mode and hasn't been manually modified
             if (!isDryRunEffective && !forcePush && plansToSync.isNotEmpty() && liveHpSnapshot != null) {
+                val holiday = liveHpSnapshot.activeHolidayMode
+                if (holiday?.isActive == true) {
+                    logs.add("[$nowIso] Bosch Holiday/Vacation Mode active (${holiday.summary}). Background auto-sync paused automatically until vacation ends.")
+                    stateStore.saveState(state.copy(lastRunLog = logs.joinToString("\n")))
+                    return HourlyCheckResult(
+                        timestampIso = nowIso,
+                        checkedSpotApi = true,
+                        tomorrowPricesAvailable = tomorrowComplete,
+                        pushedToHeatPump = false,
+                        syncedDates = emptyList(),
+                        logs = logs
+                    )
+                }
+
                 val expectedTodaySig = dbTodayRecord?.hcSignature ?: state.appliedScheduleSignatures[todayDayCode]
                 if (!expectedTodaySig.isNullOrBlank()) {
                     val currentSig = liveHpSnapshot.signaturesByDay[todayDayCode].orEmpty()
@@ -1053,7 +1068,10 @@ class AutoScheduleDaemon(
         )
     }
 
-    private suspend fun inspectLiveHpSnapshot(gatewayId: String): LiveHpSnapshot {
+    private suspend fun inspectLiveHpSnapshot(
+        gatewayId: String,
+        referenceDate: java.time.LocalDate = java.time.LocalDate.now(SpotPriceClient.BERLIN_ZONE)
+    ): LiveHpSnapshot {
         val hcProgName = pointTClient.getActiveSwitchProgramName(gatewayId, "/heatingCircuits/hc1")
         val existingHcProg = pointTClient.getSwitchProgram(gatewayId, "/heatingCircuits/hc1/switchPrograms/$hcProgName")
         val (onSetpoint, offSetpoint) = scheduler.detectOnAndOffSetpoints(
@@ -1069,13 +1087,17 @@ class AutoScheduleDaemon(
             .map { d -> d to scheduler.computeDaySignature(existingHcProg?.switchPoints.orEmpty(), d) }
             .filter { it.second.isNotBlank() }
             .toMap()
+        val holidayStatus = runCatching {
+            pointTClient.fetchHolidayModeStatus(gatewayId, referenceDate)
+        }.getOrNull()
         return LiveHpSnapshot(
             hcProg = existingHcProg,
             onSetpoint = onSetpoint,
             offSetpoint = offSetpoint,
             operationMode = hcMode,
             comfortTempC = comfortTemp,
-            signaturesByDay = sigByDay
+            signaturesByDay = sigByDay,
+            activeHolidayMode = holidayStatus
         )
     }
 

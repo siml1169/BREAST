@@ -248,6 +248,8 @@ class MainActivity : ComponentActivity() {
             runManualScheduleSync(forcePush = true)
         } else if (intent?.getStringExtra("action") == "probe" || intent?.action == "de.breast.ACTION_PROBE") {
             lifecycleScope.launch { runDiagnosticProbe() }
+        } else if (intent?.getStringExtra("action") == "probe_holiday" || intent?.action == "de.breast.ACTION_PROBE_HOLIDAY") {
+            lifecycleScope.launch { runHolidayProbe() }
         } else if (intent?.getStringExtra("action") == "probe_emon" || intent?.action == "de.breast.ACTION_PROBE_EMON") {
             val date = intent?.getStringExtra("date") ?: "2026-11-08"
             lifecycleScope.launch { runEmonProbe(date) }
@@ -317,6 +319,8 @@ class MainActivity : ComponentActivity() {
             runManualScheduleSync(forcePush = true)
         } else if (intent?.getStringExtra("action") == "probe" || intent?.action == "de.breast.ACTION_PROBE") {
             lifecycleScope.launch { runDiagnosticProbe() }
+        } else if (intent?.getStringExtra("action") == "probe_holiday" || intent?.action == "de.breast.ACTION_PROBE_HOLIDAY") {
+            lifecycleScope.launch { runHolidayProbe() }
         } else if (intent?.getStringExtra("action") == "probe_emon" || intent?.action == "de.breast.ACTION_PROBE_EMON") {
             val date = intent?.getStringExtra("date") ?: "2026-11-08"
             lifecycleScope.launch { runEmonProbe(date) }
@@ -2350,44 +2354,73 @@ class MainActivity : ComponentActivity() {
     }
 
     private suspend fun runDiagnosticProbe() {
-        val tokens = tokenStore.loadTokens()
-        if (tokens == null) {
-            android.util.Log.e("BREAST_PROBE", "No tokens available")
-            return
-        }
-        val gw = pointTClient.getGateways().firstOrNull() ?: run {
-            android.util.Log.e("BREAST_PROBE", "No gateways found")
-            return
-        }
-        val gwId = gw.deviceId
-        android.util.Log.i("BREAST_PROBE", "=== STARTING BOSCH GATEWAY PROBE gw=$gwId ===")
-        val rootContainers = listOf(
-            "/heatSources",
-            "/heatSources/hs1",
-            "/dhwCircuits",
-            "/dhwCircuits/dhw1",
-            "/heatingCircuits",
-            "/heatingCircuits/hc1",
-            "/system",
-            "/system/appliance",
-            "/system/sensors"
-        )
-        for (root in rootContainers) {
-            runCatching {
-                val node = pointTClient.getResource(gwId, root)
-                val refs = node?.references.orEmpty()
-                android.util.Log.i("BREAST_PROBE", "CONTAINER: $root -> refs: ${refs.map { it.id }} | val=${node?.value}")
-                for (ref in refs) {
-                    val child = pointTClient.getResource(gwId, ref.id)
-                    android.util.Log.i("BREAST_PROBE", "   REF: ${ref.id} -> val=${child?.value} | allowed=${child?.allowedValues} | type=${child?.type}")
+        runCatching {
+            val tokens = tokenStore.loadTokens()
+            if (tokens == null) {
+                android.util.Log.e("BREAST_PROBE", "No tokens available")
+                return
+            }
+            val gw = pointTClient.getGateways().firstOrNull() ?: run {
+                android.util.Log.e("BREAST_PROBE", "No gateways found")
+                return
+            }
+            val gwId = gw.deviceId
+            android.util.Log.i("BREAST_PROBE", "=== STARTING BOSCH GATEWAY PROBE gw=$gwId ===")
+            val rootContainers = listOf(
+                "/heatSources",
+                "/heatSources/hs1",
+                "/dhwCircuits",
+                "/dhwCircuits/dhw1",
+                "/heatingCircuits",
+                "/heatingCircuits/hc1",
+                "/system",
+                "/system/appliance",
+                "/system/sensors"
+            )
+            for (root in rootContainers) {
+                runCatching {
+                    val node = pointTClient.getResource(gwId, root)
+                    val refs = node?.references.orEmpty()
+                    android.util.Log.i("BREAST_PROBE", "CONTAINER: $root -> refs: ${refs.map { it.id }} | val=${node?.value}")
+                    for (ref in refs) {
+                        val child = pointTClient.getResource(gwId, ref.id)
+                        android.util.Log.i("BREAST_PROBE", "   REF: ${ref.id} -> val=${child?.value} | allowed=${child?.allowedValues} | type=${child?.type}")
+                    }
+                }.onFailure { err ->
+                    android.util.Log.e("BREAST_PROBE", "Error probing $root: ${err.message}")
                 }
+            }
+            val rawDemand = pointTClient.getRawResourceJson(gwId, "/heatSources/actualHeatDemand")
+            android.util.Log.i("BREAST_PROBE", "RAW actualHeatDemand JSON: $rawDemand")
+            android.util.Log.i("BREAST_PROBE", "=== FINISHED BOSCH GATEWAY PROBE ===")
+        }.onFailure { err ->
+            android.util.Log.e("BREAST_PROBE", "Gateway probe failed: ${err.message}")
+        }
+    }
+
+    private suspend fun runHolidayProbe() {
+        kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+            runCatching {
+                val tokens = tokenStore.loadTokens()
+                if (tokens == null) {
+                    android.util.Log.e("BREAST_HOLIDAY", "No tokens available")
+                    return@withContext
+                }
+                val gw = pointTClient.getGateways().firstOrNull() ?: run {
+                    android.util.Log.e("BREAST_HOLIDAY", "No gateways found")
+                    return@withContext
+                }
+                val gwId = gw.deviceId
+                android.util.Log.i("BREAST_HOLIDAY", "=== HOLIDAY STATUS CHECK gw=$gwId ===")
+                val status = pointTClient.fetchHolidayModeStatus(
+                    gatewayId = gwId,
+                    probeLogger = { line -> android.util.Log.i("BREAST_HOLIDAY", line) }
+                )
+                android.util.Log.i("BREAST_HOLIDAY", "RESULT: $status")
             }.onFailure { err ->
-                android.util.Log.e("BREAST_PROBE", "Error probing $root: ${err.message}")
+                android.util.Log.e("BREAST_HOLIDAY", "Holiday probe failed: ${err.message}")
             }
         }
-        val rawDemand = pointTClient.getRawResourceJson(gwId, "/heatSources/actualHeatDemand")
-        android.util.Log.i("BREAST_PROBE", "RAW actualHeatDemand JSON: $rawDemand")
-        android.util.Log.i("BREAST_PROBE", "=== FINISHED BOSCH GATEWAY PROBE ===")
     }
 
     private suspend fun runEmonProbe(targetDate: String = "2026-11-08") {

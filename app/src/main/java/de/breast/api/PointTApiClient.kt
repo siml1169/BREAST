@@ -107,6 +107,20 @@ data class ThermalDisinfectionConfig(
     val verifiedEnergyKwh: Double = 7.0
 )
 
+@Serializable
+data class HolidayModeStatus(
+    val slotId: String = "hm1",
+    val isActive: Boolean = false,
+    val startStopRaw: String? = null,
+    val startDateIso: String? = null,
+    val endDateIso: String? = null,
+    val hcMode: String? = null,
+    val dhwMode: String? = null,
+    val assignedTo: List<String> = emptyList(),
+    val awayModeEnabled: Boolean = false,
+    val summary: String = ""
+)
+
 class PointTApiClient(
     private val httpClient: OkHttpClient,
     private val authManager: SingleKeyAuthManager,
@@ -133,6 +147,36 @@ class PointTApiClient(
             "/notifications",
             "/recordings"
         )
+
+        private val ISO_DATE_REGEX = Regex("""(\d{4}-\d{2}-\d{2})""")
+
+        /**
+         * Parses Bosch `/system/holidayModes/hmX/startStop` values (e.g. "2026-12-15/2026-12-28"
+         * or "2026-12-15T00:00:00/2026-12-28T23:59:59") into an inclusive [startDate, endDate] pair.
+         */
+        fun parseHolidayStartStopRange(raw: String?): Pair<java.time.LocalDate, java.time.LocalDate>? {
+            if (raw.isNullOrBlank()) return null
+            val matches = ISO_DATE_REGEX.findAll(raw).mapNotNull { m ->
+                runCatching { java.time.LocalDate.parse(m.groupValues[1]) }.getOrNull()
+            }.toList()
+            if (matches.size < 2) return null
+            val start = matches[0]
+            val end = matches[1]
+            return if (end.isBefore(start)) end to start else start to end
+        }
+
+        fun isHolidayRangeActiveOn(raw: String?, date: java.time.LocalDate): Boolean {
+            val (start, end) = parseHolidayStartStopRange(raw) ?: return false
+            return !date.isBefore(start) && !date.isAfter(end)
+        }
+
+        /**
+         * Parses Bosch K30/K40 `/holidayMode/activeModes` `arrayData` values
+         * (e.g. `[""]` when inactive, `["hm1"]` when holiday slot 1 is active).
+         */
+        fun parseActiveHolidayModes(values: List<String>?): List<String> {
+            return values.orEmpty().map { it.trim() }.filter { it.isNotEmpty() && !it.equals("none", ignoreCase = true) && !it.equals("off", ignoreCase = true) }
+        }
     }
 
     suspend fun getGateways(): List<BoschGateway> = withContext(Dispatchers.IO) {
@@ -258,6 +302,23 @@ class PointTApiClient(
         httpClient.newCall(request).execute().use { response ->
             val body = response.body?.string().orEmpty()
             if (!response.isSuccessful || body.isBlank()) null else body
+        }
+    }
+
+    /**
+     * Read-only diagnostic GET against an arbitrary path on the Bosch PointT host,
+     * returning (httpStatusCode, responseBody). Never writes or mutates state.
+     */
+    suspend fun getRawUrlWithStatus(fullUrl: String): Pair<Int, String> = withContext(Dispatchers.IO) {
+        val token = authManager.getValidAccessToken()
+        val request = Request.Builder()
+            .url(fullUrl)
+            .header("Authorization", "Bearer $token")
+            .header("Accept", "application/json")
+            .get()
+            .build()
+        httpClient.newCall(request).execute().use { response ->
+            response.code to response.body?.string().orEmpty()
         }
     }
 
@@ -564,6 +625,100 @@ class PointTApiClient(
             spotPriceGrossCt = spotPriceGrossCt,
             spotPriceNetCt = spotPriceNetCt,
             dhwTempC = parseDouble(dhwActualNode)
+        )
+    }
+
+    /**
+     * Read-only inspection of Bosch K30/K40 holiday & away status:
+     * 1. Primary (verified live HTTP 200 on K30 RF): `/holidayMode/activeModes`
+     *    (`values: [""]` when inactive, `["hm1"]..["hm5"]` when a vacation period is active).
+     * 2. Fallback for older/other Bosch gateways: `/system/awayMode/enabled` and `/system/holidayModes`.
+     * Never writes to the gateway.
+     */
+    suspend fun fetchHolidayModeStatus(
+        gatewayId: String,
+        referenceDate: java.time.LocalDate = java.time.LocalDate.now(java.time.ZoneId.of("Europe/Berlin")),
+        probeLogger: ((String) -> Unit)? = null
+    ): HolidayModeStatus = withContext(Dispatchers.IO) {
+        fun nodeText(node: ResourceNode?): String? {
+            if (node == null) return null
+            val vals = node.values?.filter { it.isNotBlank() }
+            if (!vals.isNullOrEmpty()) return vals.joinToString(",")
+            val prim = node.value as? JsonPrimitive
+            if (prim != null && prim.content.isNotBlank()) return prim.content
+            val arr = node.value as? kotlinx.serialization.json.JsonArray
+            if (arr != null && arr.isNotEmpty()) {
+                val items = arr.mapNotNull { (it as? JsonPrimitive)?.content?.takeIf { s -> s.isNotBlank() } }
+                if (items.isNotEmpty()) return items.joinToString(",")
+            }
+            return null
+        }
+
+        // 1. Primary verified K30/K40 endpoint: /holidayMode/activeModes (single fast GET)
+        val activeModesNode = getResource(gatewayId, "/holidayMode/activeModes")
+        if (probeLogger != null) {
+            probeLogger(
+                if (activeModesNode != null) {
+                    "HIT /holidayMode/activeModes | type=${activeModesNode.type} | values=${activeModesNode.values} | allowed=${activeModesNode.allowedValues}"
+                } else {
+                    "MISS /holidayMode/activeModes"
+                }
+            )
+        }
+        if (activeModesNode != null) {
+            val rawValues = activeModesNode.values ?: (activeModesNode.value as? kotlinx.serialization.json.JsonArray)
+                ?.mapNotNull { (it as? JsonPrimitive)?.content }
+            val activeSlots = parseActiveHolidayModes(rawValues)
+            val active = activeSlots.isNotEmpty()
+            return@withContext HolidayModeStatus(
+                slotId = activeSlots.firstOrNull() ?: "none",
+                isActive = active,
+                summary = if (active) {
+                    "Bosch Holiday Mode active (${activeSlots.joinToString(", ")})"
+                } else {
+                    "No active holiday mode (/holidayMode/activeModes = empty)"
+                }
+            )
+        }
+
+        // 2. Fallback for non-K30 controllers: /system/awayMode/enabled and /system/holidayModes
+        var awayEnabled = false
+        val awayEnabledNode = getResource(gatewayId, "/system/awayMode/enabled")
+        val awayVal = nodeText(awayEnabledNode)?.lowercase()
+        if (awayVal in setOf("true", "on", "active", "1")) {
+            awayEnabled = true
+        }
+
+        val holidayRoot = getResource(gatewayId, "/system/holidayModes")
+        val slotPaths = holidayRoot?.references?.map { it.id }.orEmpty()
+        for (slotPath in slotPaths) {
+            val slotId = slotPath.substringAfterLast('/')
+            val startStop = nodeText(getResource(gatewayId, "$slotPath/startStop"))
+            val parsedRange = parseHolidayStartStopRange(startStop)
+            val dateActive = parsedRange != null &&
+                !referenceDate.isBefore(parsedRange.first) &&
+                !referenceDate.isAfter(parsedRange.second)
+            if (dateActive && parsedRange != null) {
+                val hcMode = nodeText(getResource(gatewayId, "$slotPath/hcMode"))
+                val dhwMode = nodeText(getResource(gatewayId, "$slotPath/dhwMode"))
+                return@withContext HolidayModeStatus(
+                    slotId = slotId,
+                    isActive = true,
+                    startStopRaw = startStop,
+                    startDateIso = parsedRange.first.toString(),
+                    endDateIso = parsedRange.second.toString(),
+                    hcMode = hcMode,
+                    dhwMode = dhwMode,
+                    awayModeEnabled = awayEnabled,
+                    summary = "Holiday $slotId active (${parsedRange.first}..${parsedRange.second}, hc=${hcMode ?: "?"}, dhw=${dhwMode ?: "?"})"
+                )
+            }
+        }
+
+        HolidayModeStatus(
+            isActive = awayEnabled,
+            awayModeEnabled = awayEnabled,
+            summary = if (awayEnabled) "Away mode enabled" else "No active holiday mode"
         )
     }
 }

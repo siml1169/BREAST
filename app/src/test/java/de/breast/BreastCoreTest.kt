@@ -5579,4 +5579,29 @@ class BreastCoreTest {
         assertTrue("Flat-rate holistic schedule should target warmer daytime hours (start >= 07:00, was ${plan.heatingWindows.first().startMinutes / 60}h)",
             plan.heatingWindows.first().startMinutes >= 420)
     }
+
+    @Test
+    fun `PointTApiClient parseHolidayStartStopRange parses Bosch holiday ranges and active date bounds`() {
+        val parsed = PointTApiClient.parseHolidayStartStopRange("2026-12-15/2026-12-28")
+        assertNotNull(parsed)
+        assertEquals(LocalDate.of(2026, 12, 15), parsed!!.first)
+        assertEquals(LocalDate.of(2026, 12, 28), parsed.second)
+
+        assertFalse(PointTApiClient.isHolidayRangeActiveOn("2026-12-15/2026-12-28", LocalDate.of(2026, 12, 14)))
+        assertTrue(PointTApiClient.isHolidayRangeActiveOn("2026-12-15/2026-12-28", LocalDate.of(2026, 12, 15)))
+        assertTrue(PointTApiClient.isHolidayRangeActiveOn("2026-12-15/2026-12-28", LocalDate.of(2026, 12, 21)))
+        assertTrue(PointTApiClient.isHolidayRangeActiveOn("2026-12-15/2026-12-28", LocalDate.of(2026, 12, 28)))
+        assertFalse(PointTApiClient.isHolidayRangeActiveOn("2026-12-15/2026-12-28", LocalDate.of(2026, 12, 29)))
+
+        // Also handles full ISO timestamps and safely rejects blank/unconfigured placeholders
+        assertTrue(PointTApiClient.isHolidayRangeActiveOn("2026-12-15T00:00:00/2026-12-28T23:59:59", LocalDate.of(2026, 12, 20)))
+        assertNull(PointTApiClient.parseHolidayStartStopRange(""))
+        assertNull(PointTApiClient.parseHolidayStartStopRange("2000-01-01"))
+
+        // Verified K30/K40 /holidayMode/activeModes arrayData parsing
+        assertTrue(PointTApiClient.parseActiveHolidayModes(listOf("")).isEmpty())
+        assertTrue(PointTApiClient.parseActiveHolidayModes(emptyList()).isEmpty())
+        assertEquals(listOf("hm1"), PointTApiClient.parseActiveHolidayModes(listOf("hm1")))
+        assertEquals(listOf("hm1", "hm2"), PointTApiClient.parseActiveHolidayModes(listOf("", "hm1", "hm2")))
+    }
 }

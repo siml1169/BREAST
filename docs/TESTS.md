@@ -1,6 +1,6 @@
 # BREAST Heatpump Unit Test Catalog
 
-This document indexes and explains every automated JVM unit test in the **BREAST Heatpump** repository (`124` tests total across `2` test classes).
+This document indexes and explains every automated JVM unit test in the **BREAST Heatpump** repository (`125` tests total across `2` test classes).
 
 ## Running the Test Suite
 
@@ -19,9 +19,9 @@ HTML and XML reports are written to:
 
 | Test File | Suite Class | Tests | Focus |
 | :--- | :--- | :---: | :--- |
-| [`BreastCoreTest.kt`](../app/src/test/java/de/breast/BreastCoreTest.kt) | `de.breast.BreastCoreTest` | 120 | Auth/PKCE, Keystore encryption, tariffs, spot/weather clients, static & holistic MPC schedulers, digital twin (`ControlUnitSimulator`), telemetry classification, online thermal/power observers, daemon state machine & challenger flows, i18n, and presenters |
+| [`BreastCoreTest.kt`](../app/src/test/java/de/breast/BreastCoreTest.kt) | `de.breast.BreastCoreTest` | 121 | Auth/PKCE, Keystore encryption, tariffs, spot/weather clients, static & holistic MPC schedulers, digital twin (`ControlUnitSimulator`), telemetry classification, online thermal/power observers, daemon state machine & challenger flows, i18n, and presenters |
 | [`HeatingCurveAnalyzerTest.kt`](../app/src/test/java/de/breast/telemetry/HeatingCurveAnalyzerTest.kt) | `de.breast.telemetry.HeatingCurveAnalyzerTest` | 4 | Heating-curve regression minimum sample guards, steady-state vs. cold-start transient filtering, and 24-hour bucketing |
-| **Total** | | **124** | |
+| **Total** | | **125** | |
 
 ---
 
@@ -182,7 +182,7 @@ HTML and XML reports are written to:
 
 ---
 
-## 9. Autonomous Daemon, Enforced DB Ledger, Rollover & Challenger Modal (13 tests)
+## 9. Autonomous Daemon, Enforced DB Ledger, Rollover & Challenger Modal (14 tests)
 
 | # | Test Name | Location | What It Verifies |
 | :-: | :--- | :--- | :--- |
@@ -199,6 +199,7 @@ HTML and XML reports are written to:
 | 112 | `AutoScheduleDaemon reconcileStateForDay promotes yesterday tomorrow slot and clears stale dates` | [`BreastCoreTest.kt#L4570`](../app/src/test/java/de/breast/BreastCoreTest.kt#L4570) | Unit-tests day rollover promotion (`Nov 18 -> Nov 19`) and clearing of stale yesterday cards when neither prefs nor DB has today. |
 | 113 | `AutoScheduleDaemon morning early return before 12h rolls over Nov 18 state to Nov 19` | [`BreastCoreTest.kt#L4608`](../app/src/test/java/de/breast/BreastCoreTest.kt#L4608) | Regression for Nov 19 `09:56` stuck-panel bug: verifies morning early return persists rolled-over `2026-11-19` Today state with zero HP PUTs. |
 | 114 | `reconcileStateForDay promotes tomorrow applied temperature and heals stale midday-locked setpoint from DB` | [`BreastCoreTest.kt#L5478`](../app/src/test/java/de/breast/BreastCoreTest.kt#L5478) | Regression for stale `"Target modified (21.5°C vs applied 22.0°C)"` banner: verifies midnight rollover promotes `tomorrowAppliedSliderTempC` and same-day reconciliation heals stale `lastAppliedSliderTempC` from SQLite `enforced_schedules`. |
+| 115 | `PointTApiClient parseHolidayStartStopRange parses Bosch holiday ranges and active date bounds` | [`BreastCoreTest.kt#L5584`](../app/src/test/java/de/breast/BreastCoreTest.kt#L5584) | Verifies Bosch `/system/holidayModes/hmX/startStop` ISO date and timestamp range parsing and inclusive active-date bounds used by the daemon's automatic vacation pause guard. |
 
 ---
 
@@ -206,13 +207,13 @@ HTML and XML reports are written to:
 
 | # | Test Name | Location | What It Verifies |
 | :-: | :--- | :--- | :--- |
-| 115 | `BreastI18n localization provides complete strings across EN, DE, and ZH without blank fields` | [`BreastCoreTest.kt#L2642`](../app/src/test/java/de/breast/BreastCoreTest.kt#L2642) | Guards `AppStrings` JVM classloading and verifies every UI string across `EN`, `DE`, and `ZH` is non-blank. |
-| 116 | `BreastI18n notification localization provides complete localized strings across EN, DE, and ZH` | [`BreastCoreTest.kt#L2718`](../app/src/test/java/de/breast/BreastCoreTest.kt#L2718) | Ensures all notification channel names, descriptions, auth alerts, and sync status formats are non-blank across `EN`, `DE`, and `ZH`. |
-| 117 | `BreastI18n helper methods dynamically translate physics audit, plan summaries, and curve summaries` | [`BreastCoreTest.kt#L2778`](../app/src/test/java/de/breast/BreastCoreTest.kt#L2778) | Verifies dynamic translation helpers localize switch-point labels (`HEATING ON`, `SETBACK`, `DHW low/off`) and physics summaries into `DE` and `ZH`. |
-| 118 | `ScheduleChallengeStrings localization is non-blank across EN, DE, and ZH` | [`BreastCoreTest.kt#L4242`](../app/src/test/java/de/breast/BreastCoreTest.kt#L4242) | Confirms all 11 schedule comparison modal strings (`ScheduleChallengeStrings`) load cleanly and are non-blank in `EN`, `DE`, and `ZH`. |
-| 119 | `SetbackSliderStrings are non-blank and well-formatted across EN, DE, ZH` | [`BreastCoreTest.kt#L4983`](../app/src/test/java/de/breast/BreastCoreTest.kt#L4983) | Confirms standalone `SetbackSliderStrings` (keeping `AppStrings` safely below the JVM 255-parameter cap) load cleanly and format temperatures in `EN`, `DE`, and `ZH`. |
-| 120 | `EheaterSettingsStrings are non-blank across EN, DE, ZH` | [`BreastCoreTest.kt#L5104`](../app/src/test/java/de/breast/BreastCoreTest.kt#L5104) | Confirms standalone `EheaterSettingsStrings` load cleanly with non-blank titles, descriptions, and labels across `EN`, `DE`, and `ZH`. |
-| 121 | `SettingsAnalysisPresenter buildSetbackUiModel executes cleanly across EN, DE, and ZH without formatting crashes` | [`BreastCoreTest.kt#L2823`](../app/src/test/java/de/breast/BreastCoreTest.kt#L2823) | Exercises `String.format` and badge construction for nocturnal setback diagnostics (with/without 25k prior) across all 3 languages. |
-| 122 | `SettingsAnalysisPresenter buildModulationUiModel executes cleanly across EN, DE, and ZH without formatting crashes` | [`BreastCoreTest.kt#L2906`](../app/src/test/java/de/breast/BreastCoreTest.kt#L2906) | Exercises inverter modulation UI model formatting, anchor chips, and corridor tables across `EN`, `DE`, and `ZH`. |
-| 123 | `SettingsAnalysisPresenter buildPowerUiModel executes cleanly across EN, DE, and ZH without formatting crashes` | [`BreastCoreTest.kt#L2966`](../app/src/test/java/de/breast/BreastCoreTest.kt#L2966) | Exercises adaptive eMon power calibration UI model formatting across `EN`, `DE`, and `ZH`. |
-| 124 | `SettingsAnalysisPresenter executeSafeClearDatabase in dev mode safely copies and deletes copy while preserving real database` | [`BreastCoreTest.kt#L3025`](../app/src/test/java/de/breast/BreastCoreTest.kt#L3025) | Verifies dev-mode DB clear copies and purges only the temporary copy so real user telemetry is never destroyed. |
+| 116 | `BreastI18n localization provides complete strings across EN, DE, and ZH without blank fields` | [`BreastCoreTest.kt#L2642`](../app/src/test/java/de/breast/BreastCoreTest.kt#L2642) | Guards `AppStrings` JVM classloading and verifies every UI string across `EN`, `DE`, and `ZH` is non-blank. |
+| 117 | `BreastI18n notification localization provides complete localized strings across EN, DE, and ZH` | [`BreastCoreTest.kt#L2718`](../app/src/test/java/de/breast/BreastCoreTest.kt#L2718) | Ensures all notification channel names, descriptions, auth alerts, and sync status formats are non-blank across `EN`, `DE`, and `ZH`. |
+| 118 | `BreastI18n helper methods dynamically translate physics audit, plan summaries, and curve summaries` | [`BreastCoreTest.kt#L2778`](../app/src/test/java/de/breast/BreastCoreTest.kt#L2778) | Verifies dynamic translation helpers localize switch-point labels (`HEATING ON`, `SETBACK`, `DHW low/off`) and physics summaries into `DE` and `ZH`. |
+| 119 | `ScheduleChallengeStrings localization is non-blank across EN, DE, and ZH` | [`BreastCoreTest.kt#L4242`](../app/src/test/java/de/breast/BreastCoreTest.kt#L4242) | Confirms all 11 schedule comparison modal strings (`ScheduleChallengeStrings`) load cleanly and are non-blank in `EN`, `DE`, and `ZH`. |
+| 120 | `SetbackSliderStrings are non-blank and well-formatted across EN, DE, ZH` | [`BreastCoreTest.kt#L4983`](../app/src/test/java/de/breast/BreastCoreTest.kt#L4983) | Confirms standalone `SetbackSliderStrings` (keeping `AppStrings` safely below the JVM 255-parameter cap) load cleanly and format temperatures in `EN`, `DE`, and `ZH`. |
+| 121 | `EheaterSettingsStrings are non-blank across EN, DE, ZH` | [`BreastCoreTest.kt#L5104`](../app/src/test/java/de/breast/BreastCoreTest.kt#L5104) | Confirms standalone `EheaterSettingsStrings` load cleanly with non-blank titles, descriptions, and labels across `EN`, `DE`, and `ZH`. |
+| 122 | `SettingsAnalysisPresenter buildSetbackUiModel executes cleanly across EN, DE, and ZH without formatting crashes` | [`BreastCoreTest.kt#L2823`](../app/src/test/java/de/breast/BreastCoreTest.kt#L2823) | Exercises `String.format` and badge construction for nocturnal setback diagnostics (with/without 25k prior) across all 3 languages. |
+| 123 | `SettingsAnalysisPresenter buildModulationUiModel executes cleanly across EN, DE, and ZH without formatting crashes` | [`BreastCoreTest.kt#L2906`](../app/src/test/java/de/breast/BreastCoreTest.kt#L2906) | Exercises inverter modulation UI model formatting, anchor chips, and corridor tables across `EN`, `DE`, and `ZH`. |
+| 124 | `SettingsAnalysisPresenter buildPowerUiModel executes cleanly across EN, DE, and ZH without formatting crashes` | [`BreastCoreTest.kt#L2966`](../app/src/test/java/de/breast/BreastCoreTest.kt#L2966) | Exercises adaptive eMon power calibration UI model formatting across `EN`, `DE`, and `ZH`. |
+| 125 | `SettingsAnalysisPresenter executeSafeClearDatabase in dev mode safely copies and deletes copy while preserving real database` | [`BreastCoreTest.kt#L3025`](../app/src/test/java/de/breast/BreastCoreTest.kt#L3025) | Verifies dev-mode DB clear copies and purges only the temporary copy so real user telemetry is never destroyed. |
