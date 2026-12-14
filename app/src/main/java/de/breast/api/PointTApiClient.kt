@@ -610,6 +610,8 @@ class PointTApiClient(
         val chStatusNode = getResource(gatewayId, "/heatSources/chStatus")
         val setpointNode = getResource(gatewayId, "/heatingCircuits/hc1/currentRoomSetpoint")
         val dhwActualNode = getResource(gatewayId, "/dhwCircuits/dhw1/actualTemp")
+        val refrigerantStatusNode = getResource(gatewayId, "/heatSources/hs1/refrigerant/status")
+        val startsNode = getResource(gatewayId, "/heatSources/numberOfStarts")
 
         HeatPumpTelemetrySnapshot(
             timestampIso = nowIso,
@@ -624,7 +626,9 @@ class PointTApiClient(
             chStatus = parseString(chStatusNode),
             spotPriceGrossCt = spotPriceGrossCt,
             spotPriceNetCt = spotPriceNetCt,
-            dhwTempC = parseDouble(dhwActualNode)
+            dhwTempC = parseDouble(dhwActualNode),
+            refrigerantStatus = parseString(refrigerantStatusNode),
+            compressorStarts = parseDouble(startsNode)?.toInt()
         )
     }
 

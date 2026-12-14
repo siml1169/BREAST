@@ -77,7 +77,7 @@ class SqliteTelemetryStore(
 
     companion object {
         const val DB_NAME = "breast_telemetry.db"
-        const val DB_VERSION = 3
+        const val DB_VERSION = 4
 
         const val TABLE_SNAPSHOTS = "telemetry_snapshots"
         const val COL_ID = "id"
@@ -94,6 +94,8 @@ class SqliteTelemetryStore(
         const val COL_SPOT_GROSS_CT = "spot_gross_ct"
         const val COL_SPOT_NET_CT = "spot_net_ct"
         const val COL_DHW_TEMP = "dhw_temp"
+        const val COL_REFRIGERANT_STATUS = "refrigerant_status"
+        const val COL_COMPRESSOR_STARTS = "compressor_starts"
 
         const val TABLE_ENFORCED_SCHEDULES = "enforced_schedules"
         const val COL_SCHED_TARGET_DATE = "target_date"
@@ -178,7 +180,9 @@ class SqliteTelemetryStore(
                 $COL_CH_STATUS TEXT,
                 $COL_SPOT_GROSS_CT REAL,
                 $COL_SPOT_NET_CT REAL,
-                $COL_DHW_TEMP REAL
+                $COL_DHW_TEMP REAL,
+                $COL_REFRIGERANT_STATUS TEXT,
+                $COL_COMPRESSOR_STARTS INTEGER
             )
             """.trimIndent()
         )
@@ -197,6 +201,14 @@ class SqliteTelemetryStore(
         if (oldVersion < 3) {
             createEnforcedSchedulesTable(db)
         }
+        if (oldVersion < 4) {
+            runCatching {
+                db.execSQL("ALTER TABLE $TABLE_SNAPSHOTS ADD COLUMN $COL_REFRIGERANT_STATUS TEXT")
+            }
+            runCatching {
+                db.execSQL("ALTER TABLE $TABLE_SNAPSHOTS ADD COLUMN $COL_COMPRESSOR_STARTS INTEGER")
+            }
+        }
     }
 
     override suspend fun recordSnapshot(snapshot: HeatPumpTelemetrySnapshot) = withContext(Dispatchers.IO) {
@@ -214,6 +226,8 @@ class SqliteTelemetryStore(
             snapshot.spotPriceGrossCt?.let { put(COL_SPOT_GROSS_CT, it) } ?: putNull(COL_SPOT_GROSS_CT)
             snapshot.spotPriceNetCt?.let { put(COL_SPOT_NET_CT, it) } ?: putNull(COL_SPOT_NET_CT)
             snapshot.dhwTempC?.let { put(COL_DHW_TEMP, it) } ?: putNull(COL_DHW_TEMP)
+            snapshot.refrigerantStatus?.let { put(COL_REFRIGERANT_STATUS, it) } ?: putNull(COL_REFRIGERANT_STATUS)
+            snapshot.compressorStarts?.let { put(COL_COMPRESSOR_STARTS, it) } ?: putNull(COL_COMPRESSOR_STARTS)
         }
         writableDatabase.insert(TABLE_SNAPSHOTS, null, values)
         Unit
@@ -358,7 +372,9 @@ class SqliteTelemetryStore(
             chStatus = getStringOrNull(COL_CH_STATUS),
             spotPriceGrossCt = getDoubleOrNull(COL_SPOT_GROSS_CT),
             spotPriceNetCt = getDoubleOrNull(COL_SPOT_NET_CT),
-            dhwTempC = cursor.getColumnIndex(COL_DHW_TEMP).takeIf { it >= 0 }?.let { if (cursor.isNull(it)) null else cursor.getDouble(it) }
+            dhwTempC = cursor.getColumnIndex(COL_DHW_TEMP).takeIf { it >= 0 }?.let { if (cursor.isNull(it)) null else cursor.getDouble(it) },
+            refrigerantStatus = cursor.getColumnIndex(COL_REFRIGERANT_STATUS).takeIf { it >= 0 }?.let { if (cursor.isNull(it)) null else cursor.getString(it) },
+            compressorStarts = cursor.getColumnIndex(COL_COMPRESSOR_STARTS).takeIf { it >= 0 }?.let { if (cursor.isNull(it)) null else cursor.getInt(it) }
         )
     }
 

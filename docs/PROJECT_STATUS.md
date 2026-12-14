@@ -3,8 +3,8 @@
 *Bosch Reverse Engineered API Smart Tool for Heatpump (in short: BREAST Heatpump)*
 
 **Current Version:** `1.1.0` (Daily Driver Usable)<br>
-**Last Updated:** November 29, 2026<br>
-**Build Status:** [![Build Status](https://img.shields.io/badge/Build-Passing%20(125%2F125%20tests)-brightgreen.svg)]()
+**Last Updated:** December 14, 2026<br>
+**Build Status:** [![Build Status](https://img.shields.io/badge/Build-Passing%20(127%2F127%20tests)-brightgreen.svg)]()
 
 ---
 
@@ -37,9 +37,9 @@
 | **Hardware Protection** | Thermostat Override Detection | ✅ Complete | Detects external setpoint / switch point / `operationMode` modifications |
 | | Enforced Schedule DB Ledger & Challenger Modal | ✅ Complete | SQLite `enforced_schedules` (DB v3) + interactive **Keep Current** vs **Switch to New** comparison modal (`BREAST_DB`, `MANUAL_OVERRIDE`, `LEGACY_HP`) |
 | | Strictly Read-Only Pull-to-Refresh | ✅ Complete | Drag-and-release fetches live telemetry, reconciles Today/Tomorrow cards from DB, and redraws UI without pushing schedules |
-| **Telemetry & Physics** | Telemetry Data Snapshot Model | ✅ Complete | Outdoor, Supply, Return, Condenser, Mod %, Demand (`ch`/`dhw`/`frost`), DHW temp & cached spot prices |
-| | Screed Return Sanitization & Cold-Weather DHW | ✅ Complete | Excludes DHW coil return temps (`36–66°C`) from screed model; extends freezing-weather DHW window up to `165 min` (`2.75h`) |
-| | SQLite Time-Series & Schedule Persistence | ✅ Complete | Indexed `breast_telemetry.db` (`DB_VERSION = 3`: `telemetry_snapshots` + `enforced_schedules`) |
+| **Telemetry & Physics** | Telemetry Data Snapshot Model | ✅ Complete | Outdoor, Supply, Return, Condenser, Mod %, Demand (`ch`/`dhw`/`frost`), Refrigerant Status (`heating`/`dhw`/`defrost`/`alarm`), Compressor Starts counter, DHW temp & cached spot prices |
+| | Screed Return Sanitization & Cold-Weather DHW | ✅ Complete | Excludes DHW coil return temps (`36–66°C`) and authoritative `refrigerantStatus == "defrost"` cycles from screed model; extends freezing-weather DHW window up to `165 min` (`2.75h`) |
+| | SQLite Time-Series & Schedule Persistence | ✅ Complete | Indexed `breast_telemetry.db` (`DB_VERSION = 4`: `telemetry_snapshots` + `enforced_schedules`, including `refrigerant_status` & `compressor_starts`) |
 | | Adaptive Power Observer (`AdaptivePowerObserver`) | ✅ Complete | Monotonic completed-yesterday calibration against Bosch eMon (`Europe/Berlin` local-day alignment) |
 | | **25k Telemetry Window & Historical Anchor** | ✅ Complete | Fixed 25,000-point query horizon; retains running cumulative average of the last 25k points to incorporate multi-seasonal learning into new points without heap expansion |
 | | **HPC410 Non-Linear Heating Curve** | ✅ Complete | Accurately renders manufacturer exponential supply curve |

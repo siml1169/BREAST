@@ -161,11 +161,12 @@ beautiful-heisenberg/
 ├── build.gradle.kts                         # Root Gradle build configuration
 ├── docs/
 │   ├── ARCHITECTURE.md                      # Comprehensive technical architecture ([DE](ARCHITECTURE_DE.md), [ZH](ARCHITECTURE_ZH.md))
+│   ├── BOSCH_K30_POINTT_API.md              # Live-verified Bosch K30 RF PointT Cloud API catalog & ACL reference
 │   ├── HEAT_PUMP_OPTIMIZATION_PLAN.md       # Holistic optimization system v2.0 specification & physical rationale
 │   ├── HPC410_KNOWLEDGE_BASE.md             # Bosch HPC 410 & Compress 7400i AW manual technical reference
 │   ├── POSTMORTEM.md                        # Reverse engineering discoveries & root causes
 │   ├── PROJECT_STATUS.md                    # Current feature matrix and roadmap status
-│   └── TESTS.md                             # Complete catalog of all 125 automated unit tests
+│   └── TESTS.md                             # Complete catalog of all 127 automated unit tests
 ├── scripts/
 │   ├── analysis/                            # Offline inspection of telemetry DBs & PointT recordings
 │   ├── simulation/                          # Optimizer simulations & ad-hoc regression scripts
@@ -188,7 +189,7 @@ beautiful-heisenberg/
 * **Android Gradle Plugin:** `9.3.3`
 * **Kotlin:** `2.2.10`
 * **Target SDK:** Android 35 (`compileSdk = 35`, `minSdk = 26`)
-* **Unit Tests:** **125 / 125 Passing** (see [docs/TESTS.md](docs/TESTS.md))
+* **Unit Tests:** **127 / 127 Passing** (see [docs/TESTS.md](docs/TESTS.md))
 
 ### Running Unit Tests Locally
 Run unit tests from the project root:

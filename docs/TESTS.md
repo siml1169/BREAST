@@ -1,6 +1,6 @@
 # BREAST Heatpump Unit Test Catalog
 
-This document indexes and explains every automated JVM unit test in the **BREAST Heatpump** repository (`125` tests total across `2` test classes).
+This document indexes and explains every automated JVM unit test in the **BREAST Heatpump** repository (`127` tests total across `2` test classes).
 
 ## Running the Test Suite
 
@@ -19,9 +19,9 @@ HTML and XML reports are written to:
 
 | Test File | Suite Class | Tests | Focus |
 | :--- | :--- | :---: | :--- |
-| [`BreastCoreTest.kt`](../app/src/test/java/de/breast/BreastCoreTest.kt) | `de.breast.BreastCoreTest` | 121 | Auth/PKCE, Keystore encryption, tariffs, spot/weather clients, static & holistic MPC schedulers, digital twin (`ControlUnitSimulator`), telemetry classification, online thermal/power observers, daemon state machine & challenger flows, i18n, and presenters |
+| [`BreastCoreTest.kt`](../app/src/test/java/de/breast/BreastCoreTest.kt) | `de.breast.BreastCoreTest` | 123 | Auth/PKCE, Keystore encryption, tariffs, spot/weather clients, static & holistic MPC schedulers, digital twin (`ControlUnitSimulator`), telemetry classification, online thermal/power observers, daemon state machine & challenger flows, i18n, and presenters |
 | [`HeatingCurveAnalyzerTest.kt`](../app/src/test/java/de/breast/telemetry/HeatingCurveAnalyzerTest.kt) | `de.breast.telemetry.HeatingCurveAnalyzerTest` | 4 | Heating-curve regression minimum sample guards, steady-state vs. cold-start transient filtering, and 24-hour bucketing |
-| **Total** | | **125** | |
+| **Total** | | **127** | |
 
 ---
 
@@ -143,7 +143,7 @@ HTML and XML reports are written to:
 
 ---
 
-## 7. Telemetry Classification, Heating Curve & Nocturnal Setback Loss (14 tests)
+## 7. Telemetry Classification, Heating Curve & Nocturnal Setback Loss (16 tests)
 
 | # | Test Name | Location | What It Verifies |
 | :-: | :--- | :--- | :--- |
@@ -157,6 +157,8 @@ HTML and XML reports are written to:
 | 84 | `extractCleanScreedReturnTempC excludes DHW coil spikes and prevents 0-percent modulation collapse` | [`BreastCoreTest.kt#L4674`](../app/src/test/java/de/breast/BreastCoreTest.kt#L4674) | Regression for Nov 20–26 `0%` mod bug: ignores `42.2°C` DHW and post-DHW purge frames (`ret > sup + 1.5`), and verifies optimizer rejects raw `46.9°C` input. |
 | 85 | `SetbackHeatLossEstimator rejects null modulation and short post-compressor cycling gaps during raised eco setback` | [`BreastCoreTest.kt#L5221`](../app/src/test/java/de/breast/BreastCoreTest.kt#L5221) | Regression for Dec 5–8 raised `eco = 19.5°C` nocturnal cycling skew: rejects snapshots with `null` modulation and short `1.5h` `0%`-mod pauses between active compressor pulses. |
 | 86 | `SetbackHeatLossEstimator trims 30-min post-compressor pipe transient on long zero-mod nocturnal decay` | [`BreastCoreTest.kt#L5277`](../app/src/test/java/de/breast/BreastCoreTest.kt#L5277) | Verifies the `30 min` post-compressor settling trim removes steep initial pipe-flush drop and recovers the true `0.25 K/h` passive cooling rate over the remaining `3.0h` zero-modulation tail. |
+| 86a | `HeatPumpTelemetrySnapshot classifies refrigerantStatus defrost dhw heating and preserves legacy fallback` | [`BreastCoreTest.kt#L5608`](../app/src/test/java/de/breast/BreastCoreTest.kt#L5608) | Verifies authoritative `/heatSources/hs1/refrigerant/status` (`defrost`, `dhw`, `heating`, `off`) overrides `actualHeatDemand`, excludes defrost from `extractCleanScreedReturnTempC`, and exports `refrigerant_status` + `compressor_starts` to CSV. |
+| 86b | `SetbackHeatLossEstimator excludes refrigerant defrost snapshots from nocturnal decay` | [`BreastCoreTest.kt#L5662`](../app/src/test/java/de/breast/BreastCoreTest.kt#L5662) | Ensures a `refrigerantStatus == "defrost"` snapshot splits/invalidates passive nocturnal setback cooling blocks. |
 | 87 | `analyzeHeatingCurve returns null when fewer than 5 valid heating snapshots exist` | [`HeatingCurveAnalyzerTest.kt#L14`](../app/src/test/java/de/breast/telemetry/HeatingCurveAnalyzerTest.kt#L14) | Ensures insufficient telemetry (< 5 valid CH points) returns `null` safely. |
 | 88 | `analyzeHeatingCurve correctly fits linear slope and estimates flow temperatures` | [`HeatingCurveAnalyzerTest.kt#L33`](../app/src/test/java/de/breast/telemetry/HeatingCurveAnalyzerTest.kt#L33) | Validates curve fitting against an ideal floor curve (`T_flow = 33.0 - 0.45 * T_out` across `5°C`, `10°C`, `15°C`). |
 | 89 | `analyzeHeatingCurve filters out initial cold-start warmup transients when steady state data exists` | [`HeatingCurveAnalyzerTest.kt#L60`](../app/src/test/java/de/breast/telemetry/HeatingCurveAnalyzerTest.kt#L60) | Verifies first-15-min cold-start ramp points (`20/22/24°C`) are excluded so steady-state equilibrium (`33.0°C` at `0°C`) is undistorted. |

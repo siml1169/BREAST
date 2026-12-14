@@ -16,7 +16,9 @@ data class HeatPumpTelemetrySnapshot(
     val chStatus: String? = null,
     val spotPriceGrossCt: Double? = null,
     val spotPriceNetCt: Double? = null,
-    val dhwTempC: Double? = null
+    val dhwTempC: Double? = null,
+    val refrigerantStatus: String? = null,
+    val compressorStarts: Int? = null
 ) {
     val deltaTempC: Double?
         get() = if (supplyTempC != null && returnTempC != null) supplyTempC - returnTempC else null
@@ -34,6 +36,10 @@ data class HeatPumpTelemetrySnapshot(
     val isDhwActive: Boolean
         get() = if (isThermalDisinfectionActive) {
             true
+        } else if (refrigerantStatus?.equals("defrost", ignoreCase = true) == true) {
+            false
+        } else if (!refrigerantStatus.isNullOrBlank()) {
+            refrigerantStatus.equals("dhw", ignoreCase = true)
         } else if (demand != null) {
             demand.contains("dhw", ignoreCase = true)
         } else {
@@ -45,17 +51,25 @@ data class HeatPumpTelemetrySnapshot(
         }
 
     val isDefrostActive: Boolean
-        get() = ((modulationPct ?: 0.0) > 5.0) && !isDhwActive && !isThermalDisinfectionActive && (
-            demand?.contains("defrost", ignoreCase = true) == true ||
-                (supplyTempC != null && returnTempC != null && (supplyTempC - returnTempC) < -0.2)
-        )
+        get() = if (!refrigerantStatus.isNullOrBlank()) {
+            refrigerantStatus.equals("defrost", ignoreCase = true)
+        } else {
+            ((modulationPct ?: 0.0) > 5.0) && !isDhwActive && !isThermalDisinfectionActive && (
+                demand?.contains("defrost", ignoreCase = true) == true ||
+                    (supplyTempC != null && returnTempC != null && (supplyTempC - returnTempC) < -0.2)
+            )
+        }
 
     val isHeatingActive: Boolean
         get() = !isDhwActive && !isDefrostActive && !isThermalDisinfectionActive && ((modulationPct ?: 0.0) > 5.0) && (
-            demand?.contains("ch", ignoreCase = true) == true ||
-                demand?.contains("hc", ignoreCase = true) == true ||
-                demand?.contains("frost", ignoreCase = true) == true ||
-                (demand == null && chStatus?.equals("on", ignoreCase = true) == true && (modulationPct ?: 0.0) > 10.0 && (deltaTempC ?: 0.0) > 0.5)
+            if (!refrigerantStatus.isNullOrBlank()) {
+                refrigerantStatus.equals("heating", ignoreCase = true)
+            } else {
+                demand?.contains("ch", ignoreCase = true) == true ||
+                    demand?.contains("hc", ignoreCase = true) == true ||
+                    demand?.contains("frost", ignoreCase = true) == true ||
+                    (demand == null && chStatus?.equals("on", ignoreCase = true) == true && (modulationPct ?: 0.0) > 10.0 && (deltaTempC ?: 0.0) > 0.5)
+            }
         )
 
     val isIdle: Boolean
@@ -74,12 +88,14 @@ data class HeatPumpTelemetrySnapshot(
             demand ?: "",
             chStatus ?: "",
             spotPriceGrossCt?.let { String.format("%.2f", it) } ?: "",
-            spotPriceNetCt?.let { String.format("%.2f", it) } ?: ""
+            spotPriceNetCt?.let { String.format("%.2f", it) } ?: "",
+            refrigerantStatus ?: "",
+            compressorStarts?.toString() ?: ""
         ).joinToString(",")
     }
 
     companion object {
-        const val CSV_HEADER = "timestamp_iso,epoch_seconds,outdoor_temp_c,supply_temp_c,return_temp_c,condenser_temp_c,setpoint_temp_c,modulation_pct,demand,ch_status,spot_price_gross_ct,spot_price_net_ct"
+        const val CSV_HEADER = "timestamp_iso,epoch_seconds,outdoor_temp_c,supply_temp_c,return_temp_c,condenser_temp_c,setpoint_temp_c,modulation_pct,demand,ch_status,spot_price_gross_ct,spot_price_net_ct,refrigerant_status,compressor_starts"
 
         const val MIN_VALID_SCREED_RETURN_C = 14.0
         const val MAX_VALID_SCREED_RETURN_C = 33.5

@@ -5604,4 +5604,99 @@ class BreastCoreTest {
         assertEquals(listOf("hm1"), PointTApiClient.parseActiveHolidayModes(listOf("hm1")))
         assertEquals(listOf("hm1", "hm2"), PointTApiClient.parseActiveHolidayModes(listOf("", "hm1", "hm2")))
     }
+
+    @Test
+    fun `HeatPumpTelemetrySnapshot classifies refrigerantStatus defrost dhw heating and preserves legacy fallback`() {
+        // 1. Live K30 refrigerantStatus="defrost" overrides demand="ch" even before supply drops below return
+        val defrostDuringCh = HeatPumpTelemetrySnapshot(
+            timestampIso = "2026-12-14T03:00:00Z",
+            epochSeconds = 1797217200L,
+            outdoorTempC = 0.5,
+            supplyTempC = 29.0,
+            returnTempC = 28.2,
+            condenserTempC = 30.0,
+            setpointTempC = 21.5,
+            modulationPct = 65.0,
+            demand = "ch",
+            chStatus = "on",
+            refrigerantStatus = "defrost",
+            compressorStarts = 2414
+        )
+        assertTrue("refrigerantStatus=defrost must flag isDefrostActive", defrostDuringCh.isDefrostActive)
+        assertFalse("defrost must not be classified as space heating", defrostDuringCh.isHeatingActive)
+        assertFalse("defrost must not be classified as DHW", defrostDuringCh.isDhwActive)
+        assertFalse("defrost must not be idle", defrostDuringCh.isIdle)
+
+        // 2. Defrost during active DHW demand still flags defrost rather than polluting DHW/screed
+        val defrostDuringDhw = defrostDuringCh.copy(demand = "dhw")
+        assertTrue(defrostDuringDhw.isDefrostActive)
+        assertFalse(defrostDuringDhw.isDhwActive)
+
+        // 3. Authoritative DHW and Heating states from refrigerantStatus
+        val dhwSnap = defrostDuringCh.copy(demand = "ch", refrigerantStatus = "dhw")
+        assertTrue(dhwSnap.isDhwActive)
+        assertFalse(dhwSnap.isHeatingActive)
+        assertFalse(dhwSnap.isDefrostActive)
+
+        val heatingSnap = defrostDuringCh.copy(demand = null, chStatus = null, refrigerantStatus = "heating")
+        assertTrue(heatingSnap.isHeatingActive)
+        assertFalse(heatingSnap.isDhwActive)
+        assertFalse(heatingSnap.isDefrostActive)
+
+        val offSnap = defrostDuringCh.copy(modulationPct = 0.0, refrigerantStatus = "off")
+        assertTrue(offSnap.isIdle)
+        assertFalse(offSnap.isHeatingActive)
+
+        // 4. Clean screed return extractor skips defrost snapshots even when return temp is in range
+        val cleanScreedSnap = offSnap.copy(
+            epochSeconds = 1797216300L,
+            supplyTempC = 25.0,
+            returnTempC = 24.8,
+            refrigerantStatus = "off"
+        )
+        val extracted = HeatPumpTelemetrySnapshot.extractCleanScreedReturnTempC(
+            listOf(cleanScreedSnap, defrostDuringCh)
+        )
+        assertEquals("extractCleanScreedReturnTempC must skip refrigerantStatus=defrost frame", 24.8, extracted ?: 0.0, 1e-4)
+
+        // 5. CSV export includes refrigerant_status and compressor_starts columns
+        val csvRow = defrostDuringCh.toCsvRow()
+        assertTrue(HeatPumpTelemetrySnapshot.CSV_HEADER.endsWith(",refrigerant_status,compressor_starts"))
+        assertTrue("CSV row should end with defrost,2414 (was $csvRow)", csvRow.endsWith(",defrost,2414"))
+    }
+
+    @Test
+    fun `SetbackHeatLossEstimator excludes refrigerant defrost snapshots from nocturnal decay`() {
+        val baseEpoch = java.time.Instant.parse("2026-12-13T21:00:00Z").epochSecond
+        val snaps = mutableListOf<HeatPumpTelemetrySnapshot>()
+        // 16 snapshots over 4 hours; inject a defrost pulse at the midpoint (mod=0 transition edge)
+        for (i in 0..16) {
+            val epoch = baseEpoch + i * 900L
+            val isMidDefrost = (i == 8)
+            snaps.add(
+                HeatPumpTelemetrySnapshot(
+                    timestampIso = java.time.Instant.ofEpochSecond(epoch).toString(),
+                    epochSeconds = epoch,
+                    outdoorTempC = 1.0,
+                    supplyTempC = 26.0 - i * 0.08,
+                    returnTempC = 25.8 - i * 0.08,
+                    setpointTempC = 19.5,
+                    modulationPct = if (isMidDefrost) 0.0 else 0.0,
+                    demand = "",
+                    chStatus = "off",
+                    refrigerantStatus = if (isMidDefrost) "defrost" else "off",
+                    compressorStarts = 2413 + if (i >= 8) 1 else 0
+                )
+            )
+        }
+        val estimator = SetbackHeatLossEstimator(
+            targetSetpointTempC = 21.5,
+            minDurationHours = 2.5,
+            enforceNocturnalOnly = true
+        )
+        // Because the midpoint defrost splits the 4h window into two <= 2.0h halves (< 2.5h minDurationHours),
+        // no single uncontaminated 2.5h passive block exists.
+        val result = estimator.estimateBuildingHeatLoss(snaps)
+        assertNull("Defrost snapshot must split/invalidate passive nocturnal cooling block", result)
+    }
 }

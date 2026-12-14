@@ -184,7 +184,7 @@ class SetbackHeatLossEstimator(
 
             // Always track compressor activity even outside nocturnal window so post-heating
             // transients right after sunset/evening setback pulses are accurately detected.
-            val compressorRunning = (rawMod != null && rawMod > 0.0) || snap.isHeatingActive || snap.isDhwActive
+            val compressorRunning = (rawMod != null && rawMod > 0.0) || snap.isHeatingActive || snap.isDhwActive || snap.isDefrostActive
             if (compressorRunning) {
                 lastCompressorActiveEpoch = snap.epochSeconds
             }
@@ -221,6 +221,7 @@ class SetbackHeatLossEstimator(
                 isCompressorStrictlyZero &&
                 !snap.isHeatingActive &&
                 !snap.isDhwActive &&
+                !snap.isDefrostActive &&
                 kotlin.math.abs(sup - ret) <= 1.5
 
             if (isSetback) {
