@@ -108,6 +108,52 @@ data class ThermalDisinfectionConfig(
 )
 
 @Serializable
+data class HolidayPeriod(
+    val id: Int = 1,
+    val startDate: String,
+    val endDate: String,
+    val heatingMode: String? = null,
+    val fixTemperature: Double? = null,
+    val dhwMode: String? = null,
+    val assignedTo: List<String> = emptyList()
+) {
+    fun parsedStartDate(): java.time.LocalDate? =
+        runCatching { java.time.LocalDate.parse(startDate) }.getOrNull()
+
+    fun parsedEndDate(): java.time.LocalDate? =
+        runCatching { java.time.LocalDate.parse(endDate) }.getOrNull()
+
+    fun isActiveOn(date: java.time.LocalDate): Boolean {
+        val start = parsedStartDate() ?: return false
+        val end = parsedEndDate() ?: return false
+        val (s, e) = if (end.isBefore(start)) end to start else start to end
+        return !date.isBefore(s) && !date.isAfter(e)
+    }
+
+    fun formatBrief(): String {
+        val chPart = when {
+            heatingMode.equals("OFF", ignoreCase = true) -> "CH: OFF"
+            fixTemperature != null -> {
+                val tempStr = if (fixTemperature % 1.0 == 0.0) {
+                    "${fixTemperature.toInt()}°C"
+                } else {
+                    String.format(java.util.Locale.US, "%.1f°C", fixTemperature)
+                }
+                "CH: $tempStr"
+            }
+            !heatingMode.isNullOrBlank() -> "CH: $heatingMode"
+            else -> "CH: Holiday"
+        }
+        val dhwPart = when {
+            dhwMode.equals("OFF_TD", ignoreCase = true) -> "DHW: OFF (TD active)"
+            !dhwMode.isNullOrBlank() -> "DHW: $dhwMode"
+            else -> null
+        }
+        return listOfNotNull(chPart, dhwPart).joinToString("  •  ")
+    }
+}
+
+@Serializable
 data class HolidayModeStatus(
     val slotId: String = "hm1",
     val isActive: Boolean = false,
@@ -116,10 +162,27 @@ data class HolidayModeStatus(
     val endDateIso: String? = null,
     val hcMode: String? = null,
     val dhwMode: String? = null,
+    val fixTemperatureC: Double? = null,
     val assignedTo: List<String> = emptyList(),
     val awayModeEnabled: Boolean = false,
+    val scheduledPeriods: List<HolidayPeriod> = emptyList(),
     val summary: String = ""
-)
+) {
+    fun activePeriodOn(date: java.time.LocalDate): HolidayPeriod? =
+        scheduledPeriods.firstOrNull { it.isActiveOn(date) }
+
+    fun isHolidayOn(date: java.time.LocalDate, today: java.time.LocalDate): Boolean {
+        if (activePeriodOn(date) != null) return true
+        return date == today && isActive
+    }
+
+    fun nextUpcomingPeriod(afterDate: java.time.LocalDate): HolidayPeriod? =
+        scheduledPeriods
+            .mapNotNull { p -> p.parsedStartDate()?.let { start -> start to p } }
+            .filter { (start, _) -> start.isAfter(afterDate) }
+            .minByOrNull { (start, _) -> start }
+            ?.second
+}
 
 class PointTApiClient(
     private val httpClient: OkHttpClient,
@@ -176,6 +239,37 @@ class PointTApiClient(
          */
         fun parseActiveHolidayModes(values: List<String>?): List<String> {
             return values.orEmpty().map { it.trim() }.filter { it.isNotEmpty() && !it.equals("none", ignoreCase = true) && !it.equals("off", ignoreCase = true) }
+        }
+
+        /**
+         * Parses Bosch K30/K40 `/holidayMode/list` (`type: "holidayModeArray"`) JSON into structured [HolidayPeriod] items.
+         */
+        fun parseHolidayModeListJson(rawJson: String?): List<HolidayPeriod> {
+            if (rawJson.isNullOrBlank()) return emptyList()
+            val parser = Json { ignoreUnknownKeys = true; isLenient = true }
+            val root = runCatching { parser.parseToJsonElement(rawJson) as? JsonObject }.getOrNull() ?: return emptyList()
+            val valuesArr = root["values"] as? kotlinx.serialization.json.JsonArray ?: return emptyList()
+            return valuesArr.mapNotNull { elem ->
+                val obj = elem as? JsonObject ?: return@mapNotNull null
+                val start = (obj["startDate"] as? JsonPrimitive)?.content?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+                val end = (obj["endDate"] as? JsonPrimitive)?.content?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+                val id = (obj["id"] as? JsonPrimitive)?.content?.toIntOrNull() ?: 1
+                val heatingMode = (obj["heatingMode"] as? JsonPrimitive)?.content?.trim()?.takeIf { it.isNotEmpty() }
+                val fixTemp = (obj["fixTemperature"] as? JsonPrimitive)?.content?.toDoubleOrNull()
+                val dhwMode = (obj["dhwMode"] as? JsonPrimitive)?.content?.trim()?.takeIf { it.isNotEmpty() }
+                val assigned = (obj["assignedTo"] as? kotlinx.serialization.json.JsonArray)
+                    ?.mapNotNull { (it as? JsonPrimitive)?.content?.trim()?.takeIf { s -> s.isNotEmpty() } }
+                    .orEmpty()
+                HolidayPeriod(
+                    id = id,
+                    startDate = start,
+                    endDate = end,
+                    heatingMode = heatingMode,
+                    fixTemperature = fixTemp,
+                    dhwMode = dhwMode,
+                    assignedTo = assigned
+                )
+            }
         }
     }
 
@@ -634,8 +728,9 @@ class PointTApiClient(
 
     /**
      * Read-only inspection of Bosch K30/K40 holiday & away status:
-     * 1. Primary (verified live HTTP 200 on K30 RF): `/holidayMode/activeModes`
-     *    (`values: [""]` when inactive, `["hm1"]..["hm5"]` when a vacation period is active).
+     * 1. Primary (verified live HTTP 200 on K30 RF):
+     *    - `/holidayMode/list` (`holidayModeArray` with exact `startDate`, `endDate`, `fixTemperature`, `heatingMode`, `dhwMode`, `assignedTo`)
+     *    - `/holidayMode/activeModes` (`[""]` when inactive, `["hm1"]..["hm5"]` when active)
      * 2. Fallback for older/other Bosch gateways: `/system/awayMode/enabled` and `/system/holidayModes`.
      * Never writes to the gateway.
      */
@@ -658,7 +753,19 @@ class PointTApiClient(
             return null
         }
 
-        // 1. Primary verified K30/K40 endpoint: /holidayMode/activeModes (single fast GET)
+        // 1. Primary verified K30/K40 endpoints: /holidayMode/list + /holidayMode/activeModes
+        val listRaw = getRawResourceJson(gatewayId, "/holidayMode/list")
+        val scheduledPeriods = parseHolidayModeListJson(listRaw)
+        if (probeLogger != null) {
+            probeLogger(
+                if (listRaw != null) {
+                    "HIT /holidayMode/list | periods=${scheduledPeriods.size} | raw=${listRaw.replace("\n", " ").take(400)}"
+                } else {
+                    "MISS /holidayMode/list"
+                }
+            )
+        }
+
         val activeModesNode = getResource(gatewayId, "/holidayMode/activeModes")
         if (probeLogger != null) {
             probeLogger(
@@ -669,19 +776,43 @@ class PointTApiClient(
                 }
             )
         }
-        if (activeModesNode != null) {
-            val rawValues = activeModesNode.values ?: (activeModesNode.value as? kotlinx.serialization.json.JsonArray)
+
+        if (listRaw != null || activeModesNode != null) {
+            val rawValues = activeModesNode?.values ?: (activeModesNode?.value as? kotlinx.serialization.json.JsonArray)
                 ?.mapNotNull { (it as? JsonPrimitive)?.content }
             val activeSlots = parseActiveHolidayModes(rawValues)
-            val active = activeSlots.isNotEmpty()
-            return@withContext HolidayModeStatus(
-                slotId = activeSlots.firstOrNull() ?: "none",
-                isActive = active,
-                summary = if (active) {
+            val activePeriodToday = scheduledPeriods.firstOrNull { it.isActiveOn(referenceDate) }
+            val upcomingPeriod = scheduledPeriods
+                .mapNotNull { p -> p.parsedStartDate()?.let { s -> s to p } }
+                .filter { (s, _) -> s.isAfter(referenceDate) }
+                .minByOrNull { (s, _) -> s }
+                ?.second
+            val active = activeSlots.isNotEmpty() || activePeriodToday != null
+            val displayPeriod = activePeriodToday ?: upcomingPeriod
+
+            val summary = when {
+                active && activePeriodToday != null ->
+                    "Bosch Holiday Mode active (${activePeriodToday.startDate} – ${activePeriodToday.endDate}, ${activePeriodToday.formatBrief()})"
+                active ->
                     "Bosch Holiday Mode active (${activeSlots.joinToString(", ")})"
-                } else {
-                    "No active holiday mode (/holidayMode/activeModes = empty)"
-                }
+                upcomingPeriod != null ->
+                    "Upcoming Bosch Holiday: ${upcomingPeriod.startDate} – ${upcomingPeriod.endDate} (${upcomingPeriod.formatBrief()})"
+                else ->
+                    "No holiday periods scheduled"
+            }
+
+            return@withContext HolidayModeStatus(
+                slotId = activeSlots.firstOrNull() ?: displayPeriod?.let { "hm${it.id}" } ?: "none",
+                isActive = active,
+                startStopRaw = displayPeriod?.let { "${it.startDate}/${it.endDate}" },
+                startDateIso = displayPeriod?.startDate,
+                endDateIso = displayPeriod?.endDate,
+                hcMode = displayPeriod?.heatingMode,
+                dhwMode = displayPeriod?.dhwMode,
+                fixTemperatureC = displayPeriod?.fixTemperature,
+                assignedTo = displayPeriod?.assignedTo.orEmpty(),
+                scheduledPeriods = scheduledPeriods,
+                summary = summary
             )
         }
 

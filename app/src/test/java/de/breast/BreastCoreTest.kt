@@ -5699,4 +5699,134 @@ class BreastCoreTest {
         val result = estimator.estimateBuildingHeatLoss(snaps)
         assertNull("Defrost snapshot must split/invalidate passive nocturnal cooling block", result)
     }
+
+    @Test
+    fun `PointTApiClient parseHolidayModeListJson parses K30 holidayModeArray and evaluates active vs upcoming dates`() {
+        val rawK30Json = """
+            {"id":"/holidayMode/list","type":"holidayModeArray","writeable":0,"values":[
+              {"id":1,"fixTemperature":16,"dhwMode":"OFF","heatingMode":"FIX_TEMPERATURE","endDate":"2026-12-29","assignedTo":["hc1","dhw1"],"startDate":"2026-12-19"},
+              {"id":2,"fixTemperature":17.5,"dhwMode":"OFF_TD","heatingMode":"FIX_TEMPERATURE","endDate":"2027-02-10","assignedTo":["hc1","dhw1"],"startDate":"2027-02-01"}
+            ]}
+        """.trimIndent()
+
+        val periods = PointTApiClient.parseHolidayModeListJson(rawK30Json)
+        assertEquals(2, periods.size)
+        val first = periods[0]
+        assertEquals("2026-12-19", first.startDate)
+        assertEquals("2026-12-29", first.endDate)
+        assertEquals(16.0, first.fixTemperature ?: 0.0, 1e-4)
+        assertEquals("OFF", first.dhwMode)
+        assertEquals("CH: 16°C  •  DHW: OFF", first.formatBrief())
+        assertEquals("CH: 17.5°C  •  DHW: OFF (TD active)", periods[1].formatBrief())
+
+        val statusOnDec18 = de.breast.api.HolidayModeStatus(
+            isActive = false,
+            scheduledPeriods = periods
+        )
+        val dec18 = LocalDate.of(2026, 12, 18)
+        val dec19 = LocalDate.of(2026, 12, 19)
+        val dec29 = LocalDate.of(2026, 12, 29)
+        val dec30 = LocalDate.of(2026, 12, 30)
+
+        assertFalse("Dec 18 is before vacation", statusOnDec18.isHolidayOn(dec18, dec18))
+        assertTrue("Dec 19 (tomorrow from Dec 18) must be recognized as holiday", statusOnDec18.isHolidayOn(dec19, dec18))
+        assertTrue("Dec 29 end date is inclusive", statusOnDec18.isHolidayOn(dec29, dec18))
+        assertFalse("Dec 30 is after vacation", statusOnDec18.isHolidayOn(dec30, dec18))
+        assertEquals(first, statusOnDec18.nextUpcomingPeriod(dec18))
+        assertEquals(periods[1], statusOnDec18.nextUpcomingPeriod(dec29))
+    }
+
+    @Test
+    fun `AutoScheduleDaemon skips pushing tomorrow when tomorrow starts Bosch Holiday Mode from holidayMode list`() = runBlocking {
+        val putPaths = mutableListOf<String>()
+        val jsonMedia = "application/json".toMediaType()
+        val mockHttp = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                val p = req.url.encodedPath
+                if (req.method == "PUT") {
+                    putPaths.add(p)
+                    return@addInterceptor okhttp3.Response.Builder()
+                        .request(req)
+                        .protocol(okhttp3.Protocol.HTTP_1_1)
+                        .code(204)
+                        .message("No Content")
+                        .body("".toResponseBody(jsonMedia))
+                        .build()
+                }
+                val (code, body) = when {
+                    p.endsWith("/gateways") -> 200 to """[{"deviceId":"gw1","deviceType":"k30"}]"""
+                    p.endsWith("/holidayMode/list") -> 200 to """{"id":"/holidayMode/list","type":"holidayModeArray","writeable":0,"values":[{"id":1,"fixTemperature":16,"dhwMode":"OFF","heatingMode":"FIX_TEMPERATURE","endDate":"2026-12-29","assignedTo":["hc1","dhw1"],"startDate":"2026-12-19"}]}"""
+                    p.endsWith("/holidayMode/activeModes") -> 200 to """{"id":"/holidayMode/activeModes","type":"arrayData","writeable":0,"values":[""]}"""
+                    p.endsWith("/heatingCircuits/hc1/activeSwitchProgram") -> 200 to """{"id":"/heatingCircuits/hc1/activeSwitchProgram","value":"B"}"""
+                    p.endsWith("/heatingCircuits/hc1/switchPrograms/B") -> 200 to """{"id":"/heatingCircuits/hc1/switchPrograms/B","type":"switchProgram","maxNbOfSwitchPoints":42,"maxNbOfSwitchPointsPerDay":2,"switchPointTimeRaster":15,"writeable":1,"switchPoints":[{"dayOfWeek":"Fr","setpoint":"comfort2","time":600},{"dayOfWeek":"Fr","setpoint":"eco","time":1080}]}"""
+                    p.endsWith("/heatingCircuits/hc1/operationMode") -> 200 to """{"id":"/heatingCircuits/hc1/operationMode","value":"auto"}"""
+                    p.endsWith("/heatingCircuits/hc1/temperatureLevels/comfort2") -> 200 to """{"id":"/heatingCircuits/hc1/temperatureLevels/comfort2","value":21.5}"""
+                    p.endsWith("/dhwCircuits/dhw1/operationMode") -> 200 to """{"id":"/dhwCircuits/dhw1/operationMode","value":"ownprogram"}"""
+                    p.endsWith("/dhwCircuits/dhw1/activeSwitchProgram") -> 200 to """{"id":"/dhwCircuits/dhw1/activeSwitchProgram","value":"A"}"""
+                    p.endsWith("/dhwCircuits/dhw1/switchPrograms/A") -> 200 to """{"id":"/dhwCircuits/dhw1/switchPrograms/A","type":"switchProgram","writeable":1,"switchPoints":[]}"""
+                    else -> 404 to "{}"
+                }
+                okhttp3.Response.Builder()
+                    .request(req)
+                    .protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(code)
+                    .message(if (code == 200) "OK" else "Not Found")
+                    .body(body.toResponseBody(jsonMedia))
+                    .build()
+            }
+            .build()
+
+        val dec18 = LocalDate.of(2026, 12, 18) // Friday before Saturday Dec 19 vacation
+        val dec19 = LocalDate.of(2026, 12, 19)
+        val fakeTokenStore = object : TokenStore {
+            private var tok: OAuthTokens? = OAuthTokens(
+                accessToken = "tok",
+                refreshToken = "ref"
+            )
+            override suspend fun loadTokens(): OAuthTokens? = tok
+            override suspend fun saveTokens(tokens: OAuthTokens) { tok = tokens }
+            override suspend fun clearTokens() { tok = null }
+            override suspend fun savePendingPkceVerifier(verifier: String) {}
+            override suspend fun loadPendingPkceVerifier(): String? = null
+        }
+        val authManager = SingleKeyAuthManager(mockHttp, fakeTokenStore)
+        val pointTClient = PointTApiClient(mockHttp, authManager)
+        val tariff = ElectricityTariffConfig(
+            pricingModel = TariffPricingModel.FLAT_RATE,
+            flatPriceGrossCtPerKwh = 32.0
+        )
+        val spotClient = SpotPriceClient(mockHttp, tariff)
+        val fakeStateStore = object : ScheduleStateStore {
+            var state = ScheduleSyncState(
+                lastSyncedTodayDate = dec18.toString(),
+                lastAppliedSliderTempC = 21.5,
+                appliedScheduleSignatures = mapOf("Fr" to "10:00->comfort2,18:00->eco")
+            )
+            override suspend fun loadState(): ScheduleSyncState = state
+            override suspend fun saveState(state: ScheduleSyncState) { this.state = state }
+        }
+        val daemon = AutoScheduleDaemon(
+            spotClient = spotClient,
+            pointTClient = pointTClient,
+            scheduler = SwitchProgramScheduler(
+                SwitchScheduleConfig(
+                    targetOperationHoursPerDay = 8.0,
+                    temperatureSlider = HeatingTemperatureSlider().withValue(21.5)
+                )
+            ),
+            stateStore = fakeStateStore,
+            dryRun = false
+        )
+        val checkTime = ZonedDateTime.of(2026, 12, 18, 13, 30, 0, 0, SpotPriceClient.BERLIN_ZONE)
+        val res = daemon.runHourlyCheckCycle(now = checkTime, forcePush = false)
+
+        assertFalse("Must NOT push Dec 19 schedule when Dec 19 starts Bosch Holiday Mode", res.pushedToHeatPump)
+        assertTrue("No PUT requests should be sent to Bosch gateway (got $putPaths)", putPaths.isEmpty())
+        assertTrue("Log should explain tomorrow is in Bosch Holiday Mode (logs=${res.logs})", res.logs.any { it.contains("2026-12-19") && it.contains("Holiday Mode") })
+        val saved = fakeStateStore.loadState()
+        assertNotNull("Holiday status must be persisted in ScheduleSyncState", saved.holidayModeStatus)
+        assertTrue("Tomorrow summary must show Bosch Holiday Mode (was ${saved.tomorrowWindowSummary})", saved.tomorrowWindowSummary?.contains("Bosch Holiday Mode") == true)
+        assertTrue(saved.holidayModeStatus!!.isHolidayOn(dec19, dec18))
+    }
 }

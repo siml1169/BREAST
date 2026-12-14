@@ -166,7 +166,7 @@ beautiful-heisenberg/
 │   ├── HPC410_KNOWLEDGE_BASE.md             # Bosch HPC 410 & Compress 7400i AW manual technical reference
 │   ├── POSTMORTEM.md                        # Reverse engineering discoveries & root causes
 │   ├── PROJECT_STATUS.md                    # Current feature matrix and roadmap status
-│   └── TESTS.md                             # Complete catalog of all 127 automated unit tests
+│   └── TESTS.md                             # Complete catalog of all 129 automated unit tests
 ├── scripts/
 │   ├── analysis/                            # Offline inspection of telemetry DBs & PointT recordings
 │   ├── simulation/                          # Optimizer simulations & ad-hoc regression scripts
@@ -189,7 +189,7 @@ beautiful-heisenberg/
 * **Android Gradle Plugin:** `9.3.3`
 * **Kotlin:** `2.2.10`
 * **Target SDK:** Android 35 (`compileSdk = 35`, `minSdk = 26`)
-* **Unit Tests:** **127 / 127 Passing** (see [docs/TESTS.md](docs/TESTS.md))
+* **Unit Tests:** **129 / 129 Passing** (see [docs/TESTS.md](docs/TESTS.md))
 
 ### Running Unit Tests Locally
 Run unit tests from the project root:

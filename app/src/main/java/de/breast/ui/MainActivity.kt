@@ -138,6 +138,7 @@ class MainActivity : ComponentActivity() {
     )
     private var durationSliderModel = OperationDurationSlider()
     private var liveSetbackHydrated = false
+    private var liveHolidayHydrated = false
 
     // Dashboard UI elements
     private lateinit var swipeRefreshLayout: SwipeRefreshLayout
@@ -155,6 +156,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var todayPhysicsBtn: TextView
     private lateinit var tomorrowPhysicsBtn: TextView
     private var latestSyncState: de.breast.daemon.ScheduleSyncState? = null
+    private lateinit var holidayBanner: TextView
     private lateinit var manualAdjustmentBanner: TextView
     private lateinit var syncNowBtn: Button
     private lateinit var optimizationModeBadge: TextView
@@ -681,6 +683,23 @@ class MainActivity : ComponentActivity() {
         val scheduleCard = createCard().apply {
             addView(cardSectionTitle(i18n.scheduledWindowsTitle))
             addView(cardSubtitle(i18n.scheduledWindowsSubtitle))
+
+            holidayBanner = TextView(this@MainActivity).apply {
+                setTextColor(Color.parseColor(palette.accentBlue))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTypeface(typeface, Typeface.BOLD)
+                background = roundedBg(palette.accentBlueBg, palette.accentBlueStroke, cornerDp = 8)
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                val lp = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    bottomMargin = dp(10)
+                }
+                layoutParams = lp
+                visibility = View.GONE
+            }
+            addView(holidayBanner)
 
             manualAdjustmentBanner = TextView(this@MainActivity).apply {
                 text = "⚠ manual adjustment detected, no further change"
@@ -1527,6 +1546,41 @@ class MainActivity : ComponentActivity() {
 
             val isMiddayLocked = SwitchProgramScheduler.isMiddayLocked(nowBerlin.hour)
 
+            val todayLocalDate = nowBerlin.toLocalDate()
+            val holidayStatus = syncState.holidayModeStatus
+            val activeHolidayPeriod = holidayStatus?.activePeriodOn(todayLocalDate)
+            val isHolidayActiveNow = holidayStatus?.isHolidayOn(todayLocalDate, todayLocalDate) == true
+            val upcomingHolidayPeriod = if (!isHolidayActiveNow) holidayStatus?.nextUpcomingPeriod(todayLocalDate) else null
+
+            when {
+                isHolidayActiveNow && holidayStatus != null -> {
+                    holidayBanner.visibility = View.VISIBLE
+                    holidayBanner.setTextColor(Color.parseColor(palette.accentAmber))
+                    holidayBanner.background = roundedBg(palette.accentAmberBg, palette.accentAmberStroke, cornerDp = 8)
+                    holidayBanner.text = if (activeHolidayPeriod != null) {
+                        "🏖 Bosch Holiday Mode ACTIVE (${activeHolidayPeriod.startDate} – ${activeHolidayPeriod.endDate})\n${activeHolidayPeriod.formatBrief()}  •  Background auto-sync paused"
+                    } else {
+                        "🏖 ${holidayStatus.summary}\nBackground auto-sync paused until vacation ends"
+                    }
+                }
+                upcomingHolidayPeriod != null -> {
+                    val startDt = upcomingHolidayPeriod.parsedStartDate()
+                    val daysUntil = startDt?.let { java.time.temporal.ChronoUnit.DAYS.between(todayLocalDate, it) }
+                    val countdownStr = when (daysUntil) {
+                        null -> ""
+                        1L -> " (starts tomorrow)"
+                        else -> " (in ${daysUntil}d)"
+                    }
+                    holidayBanner.visibility = View.VISIBLE
+                    holidayBanner.setTextColor(Color.parseColor(palette.accentBlue))
+                    holidayBanner.background = roundedBg(palette.accentBlueBg, palette.accentBlueStroke, cornerDp = 8)
+                    holidayBanner.text = "🏖 Upcoming Bosch Holiday: ${upcomingHolidayPeriod.startDate} – ${upcomingHolidayPeriod.endDate}$countdownStr\n${upcomingHolidayPeriod.formatBrief()}  •  Auto-pauses on start"
+                }
+                else -> {
+                    holidayBanner.visibility = View.GONE
+                }
+            }
+
             if (syncState.manualAdjustmentDetected) {
                 manualAdjustmentBanner.visibility = View.VISIBLE
                 val hint = syncState.manualAdjustmentHint ?: i18n.manualAdjustmentDetected
@@ -1605,6 +1659,10 @@ class MainActivity : ComponentActivity() {
             if (tokens != null && !settingsStore.setbackTempUserConfigured && !liveSetbackHydrated) {
                 liveSetbackHydrated = true
                 hydrateLiveSetbackTemperatureIfUnconfigured()
+            }
+            if (tokens != null && !liveHolidayHydrated) {
+                liveHolidayHydrated = true
+                hydrateLiveHolidayStatus()
             }
             if (::swipeRefreshLayout.isInitialized) {
                 swipeRefreshLayout.requestLayout()
@@ -1686,6 +1744,11 @@ class MainActivity : ComponentActivity() {
                         )
                         telemetryStore.recordSnapshot(snap)
                         updateTelemetryUi(snap)
+                        val holidayStatus = runCatching { pointTClient.fetchHolidayModeStatus(gwId) }.getOrNull()
+                        if (holidayStatus != null) {
+                            val currentState = stateStore.loadState()
+                            stateStore.saveState(currentState.copy(holidayModeStatus = holidayStatus))
+                        }
                         appendLog("Live telemetry updated: Outdoor=${snap.outdoorTempC ?: "?"}°C, Supply=${snap.supplyTempC ?: "?"}°C, Return=${snap.returnTempC ?: "?"}°C, Mod=${snap.modulationPct?.toInt() ?: 0}%")
                     }.onFailure { err ->
                         appendLog("Live telemetry update notice: ${err.message}")
@@ -1732,6 +1795,12 @@ class MainActivity : ComponentActivity() {
                 )
                 telemetryStore.recordSnapshot(snap)
                 updateTelemetryUi(snap)
+                val holidayStatus = runCatching { pointTClient.fetchHolidayModeStatus(gw.deviceId) }.getOrNull()
+                if (holidayStatus != null) {
+                    val currentState = stateStore.loadState()
+                    stateStore.saveState(currentState.copy(holidayModeStatus = holidayStatus))
+                    refreshUiStatusSuspend()
+                }
                 refreshHeatingCurveAnalysis()
                 Toast.makeText(this@MainActivity, "Telemetry snapshot saved!", Toast.LENGTH_SHORT).show()
             }.onFailure { err ->
@@ -2011,6 +2080,23 @@ class MainActivity : ComponentActivity() {
                 }
             }.onFailure { e ->
                 appendLog("Live setback eco hydration skipped: ${e.message}")
+            }
+        }
+    }
+
+    private fun hydrateLiveHolidayStatus() {
+        lifecycleScope.launch {
+            tokenStore.loadTokens() ?: return@launch
+            runCatching {
+                val gw = pointTClient.getGateways().firstOrNull() ?: return@launch
+                val status = pointTClient.fetchHolidayModeStatus(gw.deviceId)
+                val currentState = stateStore.loadState()
+                if (currentState.holidayModeStatus != status) {
+                    stateStore.saveState(currentState.copy(holidayModeStatus = status))
+                    refreshUiStatusSuspend()
+                }
+            }.onFailure { e ->
+                android.util.Log.w("BREAST_HOLIDAY", "Live holiday hydration skipped: ${e.message}")
             }
         }
     }

@@ -76,7 +76,8 @@ data class ScheduleSyncState(
     val tomorrowWindowEndMinute: Int? = null,
     val tomorrowAppliedSliderTempC: Double? = null,
     val tomorrowAppliedOperationHours: Double? = null,
-    val tomorrowAppliedPreferenceId: String? = null
+    val tomorrowAppliedPreferenceId: String? = null,
+    val holidayModeStatus: de.breast.api.HolidayModeStatus? = null
 )
 
 interface ScheduleStateStore {
@@ -704,6 +705,12 @@ class AutoScheduleDaemon(
         val effectiveExistingTodayWindows = if (existingTodayWindowsFromState.isNotEmpty()) existingTodayWindowsFromState else liveTodayWindowsFromHp
         val liveTodayHalfRunReached = SwitchProgramScheduler.isHalfRunTimeReached(effectiveExistingTodayWindows, currentMinuteOfDay)
 
+        val latestHolidayStatus = liveHpSnapshot?.activeHolidayMode ?: state.holidayModeStatus
+        val isTodayHoliday = !forcePush && liveHpSnapshot?.activeHolidayMode?.isHolidayOn(today, today) == true
+        val isTomorrowHoliday = !forcePush && liveHpSnapshot?.activeHolidayMode?.isHolidayOn(tomorrow, today) == true
+        val tomorrowHolidayPeriod = liveHpSnapshot?.activeHolidayMode?.activePeriodOn(tomorrow)
+        val todayHolidayPeriod = liveHpSnapshot?.activeHolidayMode?.activePeriodOn(today)
+
         val plansToSync = mutableListOf<DailySwitchSchedulePlan>()
         val pendingChallenges = mutableListOf<ScheduleChallenge>()
 
@@ -715,7 +722,9 @@ class AutoScheduleDaemon(
                 (hpTodaySig.isNotBlank() && hpTodaySig != expectedTodaySig) ||
                     (liveHpSnapshot.operationMode != null && !liveHpSnapshot.operationMode.equals("auto", ignoreCase = true))
                 )
-            if (todayPlan != null && (todayExplicitlyApproved || !isMiddayLocked || manualOnToday)) {
+            if (isTodayHoliday) {
+                logs.add("[$nowIso] Today ($todayStr) is inside Bosch Holiday Mode (${liveHpSnapshot?.activeHolidayMode?.summary}). Skipping today's schedule sync.")
+            } else if (todayPlan != null && (todayExplicitlyApproved || !isMiddayLocked || manualOnToday)) {
                 val evalToday = evaluateTargetForChallenge(
                     targetDate = todayStr,
                     dayOfWeekCode = todayDayCode,
@@ -741,8 +750,10 @@ class AutoScheduleDaemon(
                 evalToday.challenge?.let { pendingChallenges.add(it) }
             }
 
-            // Check Tomorrow when Day-Ahead / pricing is available
-            if (tomorrowPlan != null) {
+            // Check Tomorrow when Day-Ahead / pricing is available (unless tomorrow falls in Bosch Holiday Mode)
+            if (isTomorrowHoliday) {
+                logs.add("[$nowIso] Tomorrow ($tomorrowStr) is inside Bosch Holiday Mode (${tomorrowHolidayPeriod?.let { "${it.startDate} – ${it.endDate}, ${it.formatBrief()}" } ?: liveHpSnapshot?.activeHolidayMode?.summary}). Skipping tomorrow's schedule push.")
+            } else if (tomorrowPlan != null) {
                 val expectedTomorrowSig = dbTomorrowRecord?.hcSignature ?: state.appliedScheduleSignatures[tomorrowDayCode]
                 val evalTomorrow = evaluateTargetForChallenge(
                     targetDate = tomorrowStr,
@@ -770,19 +781,36 @@ class AutoScheduleDaemon(
             }
         } else {
             // Non-interactive (background cron / direct unit-test calls)
-            if (todayPlan != null && effectiveNeedsTodaySync && (!isTodayHalfRunReached || todayExplicitlyApproved)) {
+            if (!isTodayHoliday && todayPlan != null && effectiveNeedsTodaySync && (!isTodayHalfRunReached || todayExplicitlyApproved)) {
                 plansToSync.add(todayPlan)
             }
-            if (tomorrowPlan != null && (forcePush || needsTomorrowSync)) {
+            if (isTomorrowHoliday) {
+                logs.add("[$nowIso] Tomorrow ($tomorrowStr) is inside Bosch Holiday Mode (${tomorrowHolidayPeriod?.let { "${it.startDate} – ${it.endDate}, ${it.formatBrief()}" } ?: liveHpSnapshot?.activeHolidayMode?.summary}). Skipping tomorrow's schedule push.")
+            } else if (tomorrowPlan != null && (forcePush || needsTomorrowSync)) {
                 plansToSync.add(tomorrowPlan)
             }
 
             // Background safety: verify HP isn't in Bosch Holiday/Vacation mode and hasn't been manually modified
-            if (!isDryRunEffective && !forcePush && plansToSync.isNotEmpty() && liveHpSnapshot != null) {
+            if (!isDryRunEffective && !forcePush && liveHpSnapshot != null) {
                 val holiday = liveHpSnapshot.activeHolidayMode
-                if (holiday?.isActive == true) {
+                if (isTodayHoliday && holiday != null) {
+                    val todayHolidaySummary = todayHolidayPeriod?.let {
+                        "🏖 Bosch Holiday Mode (${it.startDate} – ${it.endDate})\n${it.formatBrief()}"
+                    } ?: "🏖 ${holiday.summary}"
+                    val tomorrowHolidaySummary = tomorrowHolidayPeriod?.let {
+                        "🏖 Bosch Holiday Mode (${it.startDate} – ${it.endDate})\n${it.formatBrief()}"
+                    } ?: state.tomorrowWindowSummary
                     logs.add("[$nowIso] Bosch Holiday/Vacation Mode active (${holiday.summary}). Background auto-sync paused automatically until vacation ends.")
-                    stateStore.saveState(state.copy(lastRunLog = logs.joinToString("\n")))
+                    stateStore.saveState(
+                        state.copy(
+                            todayWindowSummary = todayHolidaySummary,
+                            todayPhysicsBreakdown = null,
+                            tomorrowWindowSummary = tomorrowHolidaySummary,
+                            tomorrowPhysicsBreakdown = if (tomorrowHolidayPeriod != null) null else state.tomorrowPhysicsBreakdown,
+                            holidayModeStatus = latestHolidayStatus,
+                            lastRunLog = logs.joinToString("\n")
+                        )
+                    )
                     return HourlyCheckResult(
                         timestampIso = nowIso,
                         checkedSpotApi = true,
@@ -792,7 +820,8 @@ class AutoScheduleDaemon(
                         logs = logs
                     )
                 }
-
+            }
+            if (!isDryRunEffective && !forcePush && plansToSync.isNotEmpty() && liveHpSnapshot != null) {
                 val expectedTodaySig = dbTodayRecord?.hcSignature ?: state.appliedScheduleSignatures[todayDayCode]
                 if (!expectedTodaySig.isNullOrBlank()) {
                     val currentSig = liveHpSnapshot.signaturesByDay[todayDayCode].orEmpty()
@@ -813,6 +842,7 @@ class AutoScheduleDaemon(
                             state.copy(
                                 manualAdjustmentDetected = true,
                                 manualAdjustmentHint = hint,
+                                holidayModeStatus = latestHolidayStatus,
                                 lastRunLog = logs.joinToString("\n")
                             )
                         )
@@ -839,8 +869,18 @@ class AutoScheduleDaemon(
             if (pendingChallenges.isNotEmpty()) {
                 logs.add("[$nowIso] Schedule challenger(s) awaiting user confirmation (${pendingChallenges.joinToString { it.targetDate }}).")
             }
-            // Reconcile state log without touching locked summaries
-            stateStore.saveState(state.copy(lastRunLog = logs.joinToString("\n")))
+            val holidayTomorrowSummary = if (isTomorrowHoliday && tomorrowHolidayPeriod != null) {
+                "🏖 Bosch Holiday Mode (${tomorrowHolidayPeriod.startDate} – ${tomorrowHolidayPeriod.endDate})\n${tomorrowHolidayPeriod.formatBrief()}"
+            } else state.tomorrowWindowSummary
+            // Reconcile state log & holiday status without touching locked summaries
+            stateStore.saveState(
+                state.copy(
+                    tomorrowWindowSummary = holidayTomorrowSummary,
+                    tomorrowPhysicsBreakdown = if (isTomorrowHoliday && tomorrowHolidayPeriod != null) null else state.tomorrowPhysicsBreakdown,
+                    holidayModeStatus = latestHolidayStatus,
+                    lastRunLog = logs.joinToString("\n")
+                )
+            )
             return HourlyCheckResult(
                 timestampIso = nowIso,
                 checkedSpotApi = true,
@@ -989,11 +1029,14 @@ class AutoScheduleDaemon(
         }
 
         val effectiveTomorrowSummary = effectiveTomorrowPlan?.let { formatPlanSummary(it, cfg, effectiveHolisticConfig) }
-            ?: if (state.lastSyncedTomorrowDate == tomorrowStr) state.tomorrowWindowSummary
+            ?: if (isTomorrowHoliday && tomorrowHolidayPeriod != null) {
+                "🏖 Bosch Holiday Mode (${tomorrowHolidayPeriod.startDate} – ${tomorrowHolidayPeriod.endDate})\n${tomorrowHolidayPeriod.formatBrief()}"
+            } else if (state.lastSyncedTomorrowDate == tomorrowStr) state.tomorrowWindowSummary
             else null
 
         val effectiveTomorrowPhysics = effectiveTomorrowPlan?.physicsBreakdown
-            ?: if (state.lastSyncedTomorrowDate == tomorrowStr) state.tomorrowPhysicsBreakdown
+            ?: if (isTomorrowHoliday && tomorrowHolidayPeriod != null) null
+            else if (state.lastSyncedTomorrowDate == tomorrowStr) state.tomorrowPhysicsBreakdown
             else null
 
         val effectiveTomorrowDate = if (effectiveTomorrowPlan != null) {
@@ -1053,7 +1096,8 @@ class AutoScheduleDaemon(
             appliedPreferenceId = effectiveAppliedPreferenceId,
             tomorrowAppliedSliderTempC = effectiveTomorrowAppliedTemp,
             tomorrowAppliedOperationHours = effectiveTomorrowAppliedHours,
-            tomorrowAppliedPreferenceId = effectiveTomorrowAppliedPrefId
+            tomorrowAppliedPreferenceId = effectiveTomorrowAppliedPrefId,
+            holidayModeStatus = latestHolidayStatus
         )
         stateStore.saveState(newState)
 

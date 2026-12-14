@@ -1,6 +1,6 @@
 # BREAST Heatpump Unit Test Catalog
 
-This document indexes and explains every automated JVM unit test in the **BREAST Heatpump** repository (`127` tests total across `2` test classes).
+This document indexes and explains every automated JVM unit test in the **BREAST Heatpump** repository (`129` tests total across `2` test classes).
 
 ## Running the Test Suite
 
@@ -19,9 +19,9 @@ HTML and XML reports are written to:
 
 | Test File | Suite Class | Tests | Focus |
 | :--- | :--- | :---: | :--- |
-| [`BreastCoreTest.kt`](../app/src/test/java/de/breast/BreastCoreTest.kt) | `de.breast.BreastCoreTest` | 123 | Auth/PKCE, Keystore encryption, tariffs, spot/weather clients, static & holistic MPC schedulers, digital twin (`ControlUnitSimulator`), telemetry classification, online thermal/power observers, daemon state machine & challenger flows, i18n, and presenters |
+| [`BreastCoreTest.kt`](../app/src/test/java/de/breast/BreastCoreTest.kt) | `de.breast.BreastCoreTest` | 125 | Auth/PKCE, Keystore encryption, tariffs, spot/weather clients, static & holistic MPC schedulers, digital twin (`ControlUnitSimulator`), telemetry classification, online thermal/power observers, daemon state machine & challenger flows, i18n, and presenters |
 | [`HeatingCurveAnalyzerTest.kt`](../app/src/test/java/de/breast/telemetry/HeatingCurveAnalyzerTest.kt) | `de.breast.telemetry.HeatingCurveAnalyzerTest` | 4 | Heating-curve regression minimum sample guards, steady-state vs. cold-start transient filtering, and 24-hour bucketing |
-| **Total** | | **127** | |
+| **Total** | | **129** | |
 
 ---
 
@@ -219,3 +219,5 @@ HTML and XML reports are written to:
 | 123 | `SettingsAnalysisPresenter buildModulationUiModel executes cleanly across EN, DE, and ZH without formatting crashes` | [`BreastCoreTest.kt#L2906`](../app/src/test/java/de/breast/BreastCoreTest.kt#L2906) | Exercises inverter modulation UI model formatting, anchor chips, and corridor tables across `EN`, `DE`, and `ZH`. |
 | 124 | `SettingsAnalysisPresenter buildPowerUiModel executes cleanly across EN, DE, and ZH without formatting crashes` | [`BreastCoreTest.kt#L2966`](../app/src/test/java/de/breast/BreastCoreTest.kt#L2966) | Exercises adaptive eMon power calibration UI model formatting across `EN`, `DE`, and `ZH`. |
 | 125 | `SettingsAnalysisPresenter executeSafeClearDatabase in dev mode safely copies and deletes copy while preserving real database` | [`BreastCoreTest.kt#L3025`](../app/src/test/java/de/breast/BreastCoreTest.kt#L3025) | Verifies dev-mode DB clear copies and purges only the temporary copy so real user telemetry is never destroyed. |
+| 126 | `PointTApiClient parseHolidayModeListJson parses K30 holidayModeArray and evaluates active vs upcoming dates` | [`BreastCoreTest.kt#L5700`](../app/src/test/java/de/breast/BreastCoreTest.kt#L5700) | Verifies parsing of live K30 `/holidayMode/list` JSON (`startDate`, `endDate`, `fixTemperature`, `dhwMode` including `OFF_TD`) and inclusive active vs. upcoming date evaluation. |
+| 127 | `AutoScheduleDaemon skips pushing tomorrow when tomorrow starts Bosch Holiday Mode from holidayMode list` | [`BreastCoreTest.kt#L5734`](../app/src/test/java/de/breast/BreastCoreTest.kt#L5734) | Uses a mocked `OkHttpClient` interceptor to replay Dec 18 (`13:30 CET`) before a Dec 19–29 holiday, proving BREAST sends zero `PUT`s, updates tomorrow's summary to Bosch Holiday Mode, and persists `holidayModeStatus`. |

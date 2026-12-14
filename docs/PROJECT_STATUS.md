@@ -4,7 +4,7 @@
 
 **Current Version:** `1.1.0` (Daily Driver Usable)<br>
 **Last Updated:** December 14, 2026<br>
-**Build Status:** [![Build Status](https://img.shields.io/badge/Build-Passing%20(127%2F127%20tests)-brightgreen.svg)]()
+**Build Status:** [![Build Status](https://img.shields.io/badge/Build-Passing%20(129%2F129%20tests)-brightgreen.svg)]()
 
 ---
 
@@ -35,6 +35,7 @@
 | | Operation Duration Slider | ✅ Complete | `0.5 h .. 16.0 h` (step `0.5 h`) runtime selection |
 | | Midnight Boundary Handling | ✅ Complete | Prevents state leakage when operating up to 24:00 |
 | **Hardware Protection** | Thermostat Override Detection | ✅ Complete | Detects external setpoint / switch point / `operationMode` modifications |
+| | Bosch Holiday / Vacation Guard (`/holidayMode/list` + `activeModes`) | ✅ Complete | Reads exact K30 vacation dates, `fixTemperature`, and `dhwMode`; pauses background sync during holidays, skips pushing tomorrow's schedule the day before vacation starts, and renders an active/upcoming Holiday banner on the dashboard |
 | | Enforced Schedule DB Ledger & Challenger Modal | ✅ Complete | SQLite `enforced_schedules` (DB v3) + interactive **Keep Current** vs **Switch to New** comparison modal (`BREAST_DB`, `MANUAL_OVERRIDE`, `LEGACY_HP`) |
 | | Strictly Read-Only Pull-to-Refresh | ✅ Complete | Drag-and-release fetches live telemetry, reconciles Today/Tomorrow cards from DB, and redraws UI without pushing schedules |
 | **Telemetry & Physics** | Telemetry Data Snapshot Model | ✅ Complete | Outdoor, Supply, Return, Condenser, Mod %, Demand (`ch`/`dhw`/`frost`), Refrigerant Status (`heating`/`dhw`/`defrost`/`alarm`), Compressor Starts counter, DHW temp & cached spot prices |
