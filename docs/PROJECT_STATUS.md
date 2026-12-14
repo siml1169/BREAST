@@ -2,7 +2,7 @@
 
 *Bosch Reverse Engineered API Smart Tool for Heatpump (in short: BREAST Heatpump)*
 
-**Current Version:** `1.1.0` (Daily Driver Usable)<br>
+**Current Version:** `1.2.0` (Daily Driver Usable)<br>
 **Last Updated:** December 14, 2026<br>
 **Build Status:** [![Build Status](https://img.shields.io/badge/Build-Passing%20(129%2F129%20tests)-brightgreen.svg)]()
 
